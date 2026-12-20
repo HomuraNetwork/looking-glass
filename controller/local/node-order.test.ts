@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { applyMigrations } from "../src/db-bootstrap";
-import { deleteNode, enrolledFeatures, getAdminNode, listAdminNodes, listNodes, nodeTaskError, reorderNodes, upsertNode } from "../src/db";
+import { deleteNode, enrolledFeatures, getAdminNode, getAdminNodeBySlug, getNode, getNodeByInternalID, listAdminNodes, listNodes, nodeTaskError, reorderNodes, upsertNode } from "../src/db";
 import { wrapSqliteDatabase } from "./sqlite";
 
 async function db() {
@@ -29,9 +29,18 @@ describe("node display order", () => {
     await insertNode(database, "b", 3);
     await database.prepare("UPDATE nodes SET slug = 'first' WHERE id = 'a'").run();
     await database.prepare("UPDATE nodes SET slug = 'a' WHERE id = 'b'").run();
+    expect(await getNode(database, "a")).toMatchObject({ internal_id: "b", domain: "b.example.com" });
+    expect(await getNode(database, "b")).toBeNull();
+    expect(await getNodeByInternalID(database, "a")).toMatchObject({ id: "first" });
+    expect(await getAdminNodeBySlug(database, "a")).toMatchObject({ internal_id: "b" });
     expect((await getAdminNode(database, "a"))?.internal_id).toBe("a");
+    await database.prepare("UPDATE nodes SET hidden = 1 WHERE id = 'b'").run();
+    expect(await getNode(database, "a")).toBeNull();
     expect(await reorderNodes(database, ["a"])).toBe(1);
     expect(await deleteNode(database, "a")).toBe(true);
+    expect(await getAdminNode(database, "a")).toBeNull();
+    expect(await getNodeByInternalID(database, "a")).toBeNull();
+    expect(await reorderNodes(database, ["a"])).toBe(0);
     expect(await listAdminNodes(database)).toMatchObject([{ internal_id: "b", display_order: 3 }]);
   });
 

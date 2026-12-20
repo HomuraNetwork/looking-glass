@@ -485,7 +485,7 @@ export async function deleteAdminNode(id: string): Promise<{ deleted: boolean; i
     method: "DELETE",
     credentials: "same-origin",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ id }),
+    body: JSON.stringify({ internal_id: id }),
   });
   if (!response.ok) throw adminApiError(await responseError(response, "Unable to delete node"));
   return (await response.json()) as { deleted: boolean; id: string };

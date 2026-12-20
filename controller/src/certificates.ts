@@ -1,7 +1,7 @@
 import { Env } from "./config";
 import { requireAdmin } from "./admin-auth";
 import { encryptForP256PublicKey, p256KeyID } from "./certificate-encryption";
-import { getAdminNode, listAdminNodes } from "./db";
+import { getAdminNodeBySlug, listAdminNodes } from "./db";
 import { json, methodNotAllowed, readJSON } from "./http";
 import { workerWarn } from "./log";
 import { recordNodeEvent } from "./node-events";
@@ -121,7 +121,7 @@ export async function handleAdminNodeCertificate(request: Request, env: Env): Pr
 
   const body = await readJSON<AdminNodeCertificateRequest>(request);
   const nodeID = body.node_id?.trim() || "";
-  const node = await getAdminNode(env.DB, nodeID);
+  const node = await getAdminNodeBySlug(env.DB, nodeID);
   if (!node) return json({ error: "node_not_found" }, { status: 404 });
 
   const certPEM = normalizePEM(body.cert_pem || "", "CERTIFICATE");
@@ -410,7 +410,7 @@ export async function syncManagedCertificateToNode(env: Env, nodeID: string): Pr
 }
 
 async function certificateTarget(db: SqlDatabase, nodeID: string): Promise<{ id: string; domain: string; agent_encryption_public_key: string | null } | null> {
-  return db.prepare("SELECT id, domain, agent_encryption_public_key FROM nodes WHERE id = ? OR slug = ?").bind(nodeID, nodeID).first<{
+  return db.prepare("SELECT id, domain, agent_encryption_public_key FROM nodes WHERE id = ?").bind(nodeID).first<{
     id: string;
     domain: string;
     agent_encryption_public_key: string | null;

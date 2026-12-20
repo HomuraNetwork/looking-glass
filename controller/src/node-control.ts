@@ -3,7 +3,7 @@ import { autoAdvanceCertificateIssuance } from "./acme";
 import { recordDownloadUse } from "./audit";
 import { validateP256PublicKeyBase64URL } from "./certificate-encryption";
 import { syncManagedCertificateToNode } from "./certificates";
-import { enrolledFeatures, getAdminNode } from "./db";
+import { enrolledFeatures, getAdminNode, getAdminNodeBySlug } from "./db";
 import { buildSignedConfig } from "./enroll";
 import { json, methodNotAllowed, readJSON } from "./http";
 import { workerError, workerWarn } from "./log";
@@ -197,7 +197,7 @@ async function authorizedNode(request: Request, env: Env): Promise<{ nodeID: str
   if (!auth) return null;
   const requestedNode = new URL(request.url).searchParams.get("node");
   if (requestedNode && requestedNode !== auth.nodeID) {
-    const node = await getAdminNode(env.DB, requestedNode);
+    const node = await getAdminNodeBySlug(env.DB, requestedNode);
     if (node?.internal_id !== auth.nodeID) return null;
   }
   return auth;

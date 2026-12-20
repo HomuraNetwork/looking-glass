@@ -50,9 +50,9 @@ export function dnsRecordsForNode(input: NodeDomainBaseInput & { ipv4: string; i
   ];
 }
 
-export async function upsertDNSRecord(token: string, zoneID: string, record: DNSRecord): Promise<DNSRecord & { action: string }> {
+export async function upsertDNSRecord(token: string, zoneID: string, record: DNSRecord, deadline?: number): Promise<DNSRecord & { action: string }> {
   const query = new URLSearchParams({ type: record.type, name: record.name });
-  const existing = await cloudflareFetch(token, `/zones/${zoneID}/dns_records?${query.toString()}`);
+  const existing = await cloudflareFetch(token, `/zones/${zoneID}/dns_records?${query.toString()}`, {}, deadline);
   const body: DNSRecord & { ttl: number; proxied?: boolean; comment: string } = {
     ...record,
     ttl: 300,
@@ -61,20 +61,20 @@ export async function upsertDNSRecord(token: string, zoneID: string, record: DNS
   if (record.type !== "TXT") body.proxied = false;
   const id = existing.result?.[0]?.id;
   if (id) {
-    await cloudflareFetch(token, `/zones/${zoneID}/dns_records/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+    await cloudflareFetch(token, `/zones/${zoneID}/dns_records/${id}`, { method: "PATCH", body: JSON.stringify(body) }, deadline);
     return { action: "updated", ...record };
   }
-  await cloudflareFetch(token, `/zones/${zoneID}/dns_records`, { method: "POST", body: JSON.stringify(body) });
+  await cloudflareFetch(token, `/zones/${zoneID}/dns_records`, { method: "POST", body: JSON.stringify(body) }, deadline);
   return { action: "created", ...record };
 }
 
-export async function deleteDNSRecord(token: string, zoneID: string, record: Pick<DNSRecord, "type" | "name">): Promise<Array<Pick<DNSRecord, "type" | "name"> & { action: string }>> {
+export async function deleteDNSRecord(token: string, zoneID: string, record: Pick<DNSRecord, "type" | "name">, deadline?: number): Promise<Array<Pick<DNSRecord, "type" | "name"> & { action: string }>> {
   const query = new URLSearchParams({ type: record.type, name: record.name });
-  const existing = await cloudflareFetch(token, `/zones/${zoneID}/dns_records?${query.toString()}`);
+  const existing = await cloudflareFetch(token, `/zones/${zoneID}/dns_records?${query.toString()}`, {}, deadline);
   const deleted = [];
   for (const match of existing.result ?? []) {
     if (!match.id) continue;
-    await cloudflareFetch(token, `/zones/${zoneID}/dns_records/${match.id}`, { method: "DELETE" });
+    await cloudflareFetch(token, `/zones/${zoneID}/dns_records/${match.id}`, { method: "DELETE" }, deadline);
     deleted.push({ action: "deleted", ...record });
   }
   return deleted;
@@ -96,7 +96,9 @@ function normalizeLabel(label: string): string {
   return label.trim().replace(/^\.+|\.+$/g, "");
 }
 
-async function cloudflareFetch(token: string, path: string, init: RequestInit = {}): Promise<{ result?: Array<{ id?: string }> }> {
+async function cloudflareFetch(token: string, path: string, init: RequestInit = {}, deadline?: number): Promise<{ result?: Array<{ id?: string }> }> {
+  // Never start a request whose timeout could outlive our per-node lease.
+  if (deadline !== undefined && Date.now() + 11000 >= deadline * 1000) throw new Error("node_dns_lock_expiring");
   const response = await fetch(`https://api.cloudflare.com/client/v4${path}`, {
     ...init,
     signal: init.signal ?? AbortSignal.timeout(10000),

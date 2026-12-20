@@ -1,6 +1,6 @@
 import { recordOperation } from "./audit";
 import { lookupAsns, canonicalIPKey } from "./asn";
-import { getNode, nodeTaskError } from "./db";
+import { getNode, getNodeByInternalID, nodeTaskError } from "./db";
 import { clientIP, json } from "./http";
 import { inspectJobTarget, isIPAddress } from "./ip-guard";
 import { reportNodeUnavailable } from "./availability";
@@ -538,7 +538,7 @@ async function runLiveJob(input: {
     return;
   }
   // A socket can outlive an admin edit. Check policy at command time too.
-  const node = await getNode(input.env.DB, input.nodeID);
+  const node = await getNodeByInternalID(input.env.DB, input.nodeID);
   if (!input.isCurrent()) return;
   const denied = node && node.internal_id === input.nodeID ? nodeTaskError(node, command.tool) : "node_not_found";
   if (denied) {

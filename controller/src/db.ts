@@ -141,7 +141,18 @@ export function enrolledFeatures(configured: string[], reported?: string[]): str
   return Array.isArray(reported) ? configured.filter((name) => reported.includes(name)) : configured;
 }
 
-export async function getNode(db: SqlDatabase | undefined, nodeID: string): Promise<PublicNode | null> {
+// Only legacy rows without a slug expose their internal ID as a public name.
+const publicName = "COALESCE(NULLIF(TRIM(nodes.slug), ''), nodes.id)";
+
+export function getNode(db: SqlDatabase | undefined, slug: string) {
+  return findPublicNode(db, "slug", slug);
+}
+
+export function getNodeByInternalID(db: SqlDatabase | undefined, id: string) {
+  return findPublicNode(db, "id", id);
+}
+
+async function findPublicNode(db: SqlDatabase | undefined, key: "id" | "slug", value: string): Promise<PublicNode | null> {
   if (!db) return null;
   const row = await db
     .prepare(
@@ -151,10 +162,10 @@ export async function getNode(db: SqlDatabase | undefined, nodeID: string): Prom
               profile_id, capabilities, maintenance, dynamic_ip, node_profiles.config_json AS profile_config_json
        FROM nodes
        LEFT JOIN node_profiles ON node_profiles.id = COALESCE(nodes.profile_id, 'default')
-       WHERE (nodes.id = ? OR nodes.slug = ?) AND enabled = 1 AND hidden = 0 AND agent_public_key IS NOT NULL
-       ORDER BY CASE WHEN nodes.id = ? THEN 0 ELSE 1 END LIMIT 1`,
+       WHERE ${key === "id" ? "nodes.id" : publicName} = ? AND enabled = 1 AND hidden = 0 AND agent_public_key IS NOT NULL
+       ORDER BY nodes.slug IS NULL LIMIT 1`,
     )
-    .bind(nodeID, nodeID, nodeID)
+    .bind(value)
     .first<NodeRow>();
   return row ? nodeRowToPublic(row) : null;
 }
@@ -175,7 +186,15 @@ export async function listAdminNodes(db: SqlDatabase): Promise<AdminNode[]> {
   return result.results.map(nodeRowToAdmin);
 }
 
-export async function getAdminNode(db: SqlDatabase | undefined, nodeID: string): Promise<AdminNode | null> {
+export function getAdminNode(db: SqlDatabase | undefined, id: string) {
+  return findAdminNode(db, "id", id);
+}
+
+export function getAdminNodeBySlug(db: SqlDatabase | undefined, slug: string) {
+  return findAdminNode(db, "slug", slug);
+}
+
+async function findAdminNode(db: SqlDatabase | undefined, key: "id" | "slug", value: string): Promise<AdminNode | null> {
   if (!db) return null;
   const row = await db
     .prepare(
@@ -186,10 +205,10 @@ export async function getAdminNode(db: SqlDatabase | undefined, nodeID: string):
               node_profiles.config_json AS profile_config_json
        FROM nodes
        LEFT JOIN node_profiles ON node_profiles.id = COALESCE(nodes.profile_id, 'default')
-       WHERE nodes.id = ? OR nodes.slug = ?
-       ORDER BY CASE WHEN nodes.id = ? THEN 0 ELSE 1 END LIMIT 1`,
+       WHERE ${key === "id" ? "nodes.id" : publicName} = ?
+       ORDER BY nodes.slug IS NULL LIMIT 1`,
     )
-    .bind(nodeID, nodeID, nodeID)
+    .bind(value)
     .first<AdminNodeRow>();
   return row ? nodeRowToAdmin(row) : null;
 }
@@ -197,7 +216,9 @@ export async function getAdminNode(db: SqlDatabase | undefined, nodeID: string):
 export async function upsertNode(db: SqlDatabase, input: NodeUpsert): Promise<PublicNode> {
   const now = Math.floor(Date.now() / 1000);
   const slug = normalizeNodeSlug(input.id);
-  const existing = input.create_only ? null : await getAdminNode(db, input.internal_id || slug);
+  const existing = input.create_only ? null : input.internal_id
+    ? await getAdminNode(db, input.internal_id)
+    : await getAdminNodeBySlug(db, slug);
   const profileID = input.profile_id ?? "default";
   const features = input.features ?? existing?.features ?? await defaultFeaturesForProfile(db, profileID);
   const row = {
@@ -287,7 +308,7 @@ export async function upsertNode(db: SqlDatabase, input: NodeUpsert): Promise<Pu
         row.id,
       )
       .run();
-    return (await getNode(db, row.id)) ?? nodeRowToPublic(row);
+    return (await getNodeByInternalID(db, row.id)) ?? nodeRowToPublic(row);
   }
 
   // A concurrent create must hit the unique constraint, never overwrite a node.
@@ -402,15 +423,15 @@ function nodeRowToAdmin(row: AdminNodeRow): AdminNode {
 
 /**
  * Assign display_order 1..N following the given node order, in one batch.
- * Accepts internal ids or slugs. Ids not present are ignored; nodes not listed
+ * Accepts internal IDs. Ids not present are ignored; nodes not listed
  * keep their existing order (so a partial reorder does not clobber the rest).
  */
 export async function reorderNodes(db: SqlDatabase, orderedIDs: string[]): Promise<number> {
   const statements = orderedIDs.map((nodeID, index) =>
     db
       .prepare(`UPDATE nodes SET display_order = ?, updated_at = ?
-                WHERE id = COALESCE((SELECT id FROM nodes WHERE id = ?), (SELECT id FROM nodes WHERE slug = ?))`)
-      .bind(index + 1, Math.floor(Date.now() / 1000), nodeID, nodeID),
+                WHERE id = ?`)
+      .bind(index + 1, Math.floor(Date.now() / 1000), nodeID),
   );
   if (statements.length === 0) return 0;
   const results = await db.batch(statements);

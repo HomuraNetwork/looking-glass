@@ -304,6 +304,8 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
   const [challengeVisible, setChallengeVisible] = useState(false);
   const [challengeToken, setChallengeToken] = useState("");
   const [isRequestingSession, setIsRequestingSession] = useState(false);
+  const [isResolvingDNS, setIsResolvingDNS] = useState(false);
+  const [isOpeningSocket, setIsOpeningSocket] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
   const terminalRef = useRef<HTMLDivElement | null>(null);
   const sessionRef = useRef<LiveSessionState | null>(null);
@@ -311,7 +313,12 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
   const retriedWithoutSessionRef = useRef(false);
   const submittedChallengeRef = useRef("");
   const pendingPayloadRef = useRef("");
-  const sessionRequestRef = useRef(0);
+  const sessionRequestRef = useRef<symbol | null>(null);
+  const dnsRequestRef = useRef<AbortController | null>(null);
+  const trimmedTarget = target.trim();
+  const isTargetInvalid = trimmedTarget.length > 0 && !isValidTarget(trimmedTarget);
+  const busy = isResolvingDNS || isRequestingSession || isOpeningSocket;
+  const runDisabled = !node || node.maintenance || !tool || busy || connected || isTargetInvalid || (challengeVisible && !!challengeSiteKey);
 
   const stickToBottomRef = useRef(true);
   const handleTerminalScroll = () => {
@@ -327,7 +334,7 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
 
   useEffect(() => {
     return () => {
-      sessionRequestRef.current += 1;
+      sessionRequestRef.current = null;
       socketRef.current?.close();
       socketRef.current = null;
     };
@@ -341,7 +348,8 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
     setChallengeVisible(false);
     setChallengeToken("");
     setIsRequestingSession(false);
-    sessionRequestRef.current += 1;
+    setIsOpeningSocket(false);
+    submittedChallengeRef.current = "";
     if (socketRef.current) {
       socketRef.current.close();
       socketRef.current = null;
@@ -352,7 +360,12 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
     setDNSChoiceKey("");
     setDNSChoices([]);
     setSelectedAddress("");
-  }, [target, ipver, remoteDNS]);
+    setIsResolvingDNS(false);
+    return () => {
+      dnsRequestRef.current?.abort();
+      dnsRequestRef.current = null;
+    };
+  }, [node?.id, trimmedTarget, ipver, remoteDNS]);
 
   function clearOutput() {
     setLines([]);
@@ -408,6 +421,7 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
     socketRef.current?.close();
     const socket = new WebSocket(buildLiveWSURL({ id: nodeID }, token));
     socketRef.current = socket;
+    setIsOpeningSocket(true);
     let opened = false;
     const pendingFrames: LiveJobFrame[] = [];
     let flushScheduled = false;
@@ -435,6 +449,7 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
     socket.onopen = () => {
       if (socketRef.current !== socket) return;
       opened = true;
+      setIsOpeningSocket(false);
       setConnected(true);
       appendDebug("live websocket open");
       socket.send(payload);
@@ -468,6 +483,7 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
     socket.onclose = (event) => {
       if (socketRef.current !== socket) return;
       flushFrames();
+      setIsOpeningSocket(false);
       setConnected(false);
       appendDebug(`live websocket closed (${event.code})`);
       if (socketRef.current === socket) socketRef.current = null;
@@ -492,9 +508,10 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
       openSocket(nodeID, cached.token, payload);
       return;
     }
-    if (isRequestingSession) return;
+    if (sessionRequestRef.current) return;
+    const requestID = Symbol();
+    sessionRequestRef.current = requestID;
     setIsRequestingSession(true);
-    const requestID = ++sessionRequestRef.current;
     try {
       const next = await requestLiveSession(nodeID, challengeToken || undefined);
       if (requestID !== sessionRequestRef.current || node?.id !== nodeID) return;
@@ -512,32 +529,37 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
       // Let the widget issue a fresh token for the next attempt.
       challengeRef.current?.reset();
     } finally {
-      if (requestID === sessionRequestRef.current) setIsRequestingSession(false);
+      if (requestID === sessionRequestRef.current) {
+        sessionRequestRef.current = null;
+        setIsRequestingSession(false);
+      }
     }
   }
 
   async function run() {
-    if (!node || node.maintenance || !tool) return;
+    // Refs also cover two submissions before React commits the disabled state.
+    if (!node || runDisabled || dnsRequestRef.current || sessionRequestRef.current || socketRef.current) return;
     retriedWithoutSessionRef.current = false;
-    const trimmedTarget = target.trim();
     if (trimmedTarget !== target) setTarget(trimmedTarget);
     if (!trimmedTarget) {
       setLines([{ text: "command skipped: empty target" }]);
       appendDebug("empty target; command skipped");
       return;
     }
-    if (!isValidTarget(trimmedTarget)) {
-      setLines([{ text: `error: invalid target "${trimmedTarget}" (must be a valid IP address or domain name)` }]);
-      appendDebug(`invalid target ${trimmedTarget}; command rejected`);
-      return;
-    }
     setLines([{ text: `Preparing ${tool} for ${trimmedTarget}...` }]);
     appendDebug(`preparing command: ${tool} ${trimmedTarget} count=${normalizeJobCount(count)} remote_dns=${remoteDNS}`);
     const nextDNSChoiceKey = `${trimmedTarget}|${ipver}`;
     if (!remoteDNS && !isIPAddress(trimmedTarget) && (dnsChoiceKey !== nextDNSChoiceKey || dnsChoices.length === 0 || !selectedAddress)) {
-      const requestID = ++sessionRequestRef.current;
-      const dns = await resolveFrontendDNS(target, ipver);
-      if (requestID !== sessionRequestRef.current) return;
+      const lookup = new AbortController();
+      dnsRequestRef.current = lookup;
+      setIsResolvingDNS(true);
+      const dns = await resolveFrontendDNS(trimmedTarget, ipver, fetch, lookup.signal).finally(() => {
+        if (dnsRequestRef.current === lookup) {
+          dnsRequestRef.current = null;
+          setIsResolvingDNS(false);
+        }
+      });
+      if (lookup.signal.aborted) return;
       if (dns.lines.length > 0) {
         setLines((current) => dns.lines.reduce((next, line) => applyLiveJobFrame(next, { stream: "stdout", line }), current));
       }
@@ -607,9 +629,6 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
     void openSocketWithSession(node.id, pendingPayloadRef.current);
   }, [challengeVisible, challengeToken, isRequestingSession, node]);
 
-  const trimmedTarget = target.trim();
-  const isTargetInvalid = trimmedTarget.length > 0 && !isValidTarget(trimmedTarget);
-
   const ipVersionControl = (
     <ChoiceToggleGroup
       ariaLabel="IP version"
@@ -645,23 +664,23 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
         <span className="inline-flex">
           <Button
             size="sm"
-            disabled={!node || node.maintenance || !tool || isRequestingSession || isTargetInvalid}
+            disabled={runDisabled}
             onClick={run}
             className="h-9 w-9 shrink-0 text-xs [@container(min-width:42rem)]:w-auto [@container(min-width:42rem)]:px-2"
             aria-label="Run Looking Glass job"
           >
-            {isRequestingSession ? (
+            {busy ? (
               <Loader2 data-icon="inline-start" className="size-3.5 animate-spin" />
             ) : (
               <Play data-icon="inline-start" />
             )}
             <span className="sr-only [@container(min-width:42rem)]:not-sr-only [@container(min-width:42rem)]:inline">
-              {isRequestingSession ? "Connecting…" : "Run"}
+              {isResolvingDNS ? "Resolving…" : busy ? "Connecting…" : "Run"}
             </span>
           </Button>
         </span>
       </TooltipTrigger>
-      <TooltipContent>{isRequestingSession ? "Connecting…" : isTargetInvalid ? "Invalid IP address or domain" : "Run network diagnostic"}</TooltipContent>
+      <TooltipContent>{isResolvingDNS ? "Resolving…" : busy ? "Connecting…" : isTargetInvalid ? "Invalid IP address or domain" : "Run network diagnostic"}</TooltipContent>
     </Tooltip>
   );
 
@@ -738,7 +757,12 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
               if (isIPAddress(value.trim())) setIpver(value.includes(":") ? "ipv6" : "ipv4");
             }}
             onBlur={() => setTarget((prev) => prev.trim())}
-            onKeyDown={(e) => e.key === "Enter" && (connected ? stop() : run())}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" || e.repeat || e.nativeEvent.isComposing) return;
+              e.preventDefault();
+              if (connected) stop();
+              else void run();
+            }}
             className="pl-3 font-mono text-xs"
             placeholder="IP address or domain"
           />
@@ -775,7 +799,7 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
               </SelectGroup>
             </SelectContent>
           </Select>
-          <Button size="sm" disabled={!node || !selectedAddress || connected} onClick={run} className="h-8 shrink-0 gap-1.5 px-3 text-xs font-semibold shadow-xs" aria-label="Run with the selected IP">
+          <Button size="sm" disabled={runDisabled || !selectedAddress} onClick={run} className="h-8 shrink-0 gap-1.5 px-3 text-xs font-semibold shadow-xs" aria-label="Run with the selected IP">
             <Play data-icon="inline-start" className="size-3" />
             Run
           </Button>

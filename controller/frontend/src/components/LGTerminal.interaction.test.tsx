@@ -30,6 +30,57 @@ describe("LGTerminal challenge interaction", () => {
   });
   afterEach(() => { act(() => root.unmount()); container.remove(); delete window.turnstile; vi.unstubAllGlobals(); });
 
+  async function renderLocalDNS() {
+    await act(async () => root.render(createElement(LGTerminal, { node: { id: "n1", domain: "n1.example", has_ipv4: true, has_ipv6: true } })));
+    const input = container.querySelector<HTMLInputElement>("input#target")!;
+    const run = container.querySelector<HTMLButtonElement>('button[aria-label="Run Looking Glass job"]')!;
+    const change = (value: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const enter = () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label^="Remote DNS enabled"]')!.click());
+    return { run, change, enter };
+  }
+
+  it("blocks Enter and click during session creation without invalidating the session", async () => {
+    const { run, change, enter } = await renderLocalDNS();
+    let finish!: (value: Response) => void;
+    vi.mocked(fetch).mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }));
+    await change("1.1.1.1");
+    await act(async () => { run.click(); enter(); });
+    await change("example.com");
+    expect(run.disabled).toBe(true);
+    await act(async () => { enter(); run.click(); });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      finish(Response.json({ token: "live", expires_at: Math.floor(Date.now() / 1000) + 900, node: "n1", domain: "n1.example" }));
+    });
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    const socket = FakeWebSocket.instances[0];
+    expect(JSON.parse(socket.sent[0]).target).toBe("1.1.1.1");
+    await act(async () => { socket.onmessage?.({ data: '{"stream":"control","event":"complete"}' } as MessageEvent); });
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="Run Looking Glass job"]')!.disabled).toBe(false);
+  });
+
+  it("submits browser DNS once and ignores an old answer after a target edit", async () => {
+    const { run, change, enter } = await renderLocalDNS();
+    let finish!: (value: Response) => void;
+    vi.mocked(fetch).mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce(Response.json({ Answer: [{ type: 1, data: "9.9.9.9" }] }));
+    await change("old.example");
+    await act(async () => { enter(); run.click(); enter(); });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(run.disabled).toBe(true);
+    await change("new.example");
+    await act(async () => { run.click(); });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await act(async () => { finish(Response.json({ Answer: [{ type: 1, data: "8.8.8.8" }] })); });
+    expect(container.textContent).toContain("9.9.9.9");
+    expect(container.textContent).not.toContain("8.8.8.8");
+    expect(run.disabled).toBe(false);
+  });
+
   it("sends the Turnstile token in the live-session request", async () => {
     await act(async () => root.render(createElement(LGTerminal, { challengeSiteKey: "site-key", node: { id: "n1", domain: "n1.example", has_ipv4: true, has_ipv6: true } })));
     const input = container.querySelector("input#target") as HTMLInputElement;

@@ -4209,6 +4209,7 @@ function memoryD1(options: { seedRuntimeSecrets?: boolean; nodePort?: number } =
   const downloadLinks: Array<Record<string, unknown>> = [];
   const iperfSessions = new Map<string, Record<string, unknown>>();
   const operationAudit: Array<Record<string, unknown>> = [];
+  const pendingDNS = new Map<string, string>();
   const schemaTables = [
     "nodes",
     "node_profiles",
@@ -4596,6 +4597,16 @@ function memoryD1(options: { seedRuntimeSecrets?: boolean; nodePort?: number } =
                 });
                 changes = 1;
               }
+              if (sql.includes("INSERT INTO node_events") && sql.includes("dns_pending")) {
+                if (rows.get(String(values[3]))?.config_version === values[4]) {
+                  pendingDNS.set(String(values[0]), String(values[1]));
+                  changes = 1;
+                }
+              }
+              if (sql.includes("DELETE FROM node_events WHERE id = ? AND info = ?") && pendingDNS.get(String(values[0])) === values[1]) {
+                pendingDNS.delete(String(values[0]));
+                changes = 1;
+              }
               if (sql.includes("INSERT INTO task_locks")) {
                 // Guarded upsert: only take the lock when it is free/expired.
                 const name = String(values[0]);
@@ -4977,6 +4988,10 @@ function memoryD1(options: { seedRuntimeSecrets?: boolean; nodePort?: number } =
               return { results, success: true } as D1Result<T>;
             },
             async first<T>() {
+              if (sql.includes("SELECT info FROM node_events")) {
+                const info = pendingDNS.get(String(values[0]));
+                return (info ? { info } : null) as T | null;
+              }
               if (sql.includes("FROM acme_pending_orders")) {
                 return (acmeOrders.get("current") ?? null) as T | null;
               }

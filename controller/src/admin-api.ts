@@ -1,7 +1,7 @@
 import type { AppRuntime } from "./app";
 import { Env } from "./config";
 import { requireAdmin } from "./admin-auth";
-import { deleteNode, getAdminNode, listAdminNodes, NodeUpsert, reorderNodes, upsertNode } from "./db";
+import { deleteNode, getAdminNode, getAdminNodeBySlug, listAdminNodes, NodeUpsert, reorderNodes, upsertNode } from "./db";
 import { workerLog } from "./log";
 import { importManagedCertificateBundles, listAdminManagedCertificates, nodeCertificateStates, syncManagedCertificatesToNodes } from "./certificates";
 import { getDNSSettings, saveDNSSettings } from "./dns-settings";
@@ -10,7 +10,7 @@ import { json, methodNotAllowed, readJSON, RequestError } from "./http";
 import { activeNodeInitToken, issueNodeInitToken } from "./node-tokens";
 import { getAgentInstallConfig, agentReleaseInfo, buildNodeInitPayload } from "./agent-download";
 import { fetchNode, nodeOrigin } from "./node-transport";
-import { syncNodeDNS } from "./node-ip";
+import { clearPendingNodeDNS, pendingNodeDNS, syncNodeDNS, withNodeDNSLock } from "./node-ip";
 import { latestAvailabilityByNode, listNodeEvents } from "./node-events";
 import { reportNodeAvailable, reportNodeUnavailable } from "./availability";
 import { triggerNodeSync } from "./node-trigger";
@@ -49,10 +49,10 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
   if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
   if (request.method === "GET") return json({ nodes: await attachActiveInitTokens(env, await listAdminNodes(env.DB), new URL(request.url).origin) });
   if (request.method === "DELETE") {
-    const body = await readJSON<{ id?: string }>(request);
-    const id = body.id?.trim() || "";
+    const body = await readJSON<{ id?: string; internal_id?: string }>(request);
+    const id = body.internal_id?.trim() || body.id?.trim() || "";
     if (!id) return json({ error: "id_required" }, { status: 400 });
-    const node = await getAdminNode(env.DB, id);
+    const node = body.internal_id ? await getAdminNode(env.DB, id) : await getAdminNodeBySlug(env.DB, id);
     const deleted = node ? await deleteNode(env.DB, node.internal_id) : false;
     if (!deleted) return json({ error: "node_not_found" }, { status: 404 });
     return json({ deleted: true, id });
@@ -68,7 +68,9 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
     return json({ error: "invalid_node_action_url" }, { status: 400 });
   }
   if (body.auto_dns === true && !(await dnsCredentials(env))) return json({ error: "dns_config_required" }, { status: 503 });
-  const oldNode = await getAdminNode(env.DB, body.internal_id || nodeSlug);
+  const oldNode = body.internal_id
+    ? await getAdminNode(env.DB, body.internal_id)
+    : await getAdminNodeBySlug(env.DB, nodeSlug);
   if (body.create_only && oldNode) return json({ error: "node_slug_exists" }, { status: 409 });
   if (body.internal_id && oldNode?.internal_id !== body.internal_id) return json({ error: "node_not_found" }, { status: 404 });
   if (body.port !== undefined && !validTCPPort(body.port)) return json({ error: "invalid_node_port" }, { status: 400 });
@@ -137,7 +139,7 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
 }
 
 /**
- * Reorder the node list. Body: { order: string[] } of node ids/slugs, top
+ * Reorder the node list. Body: { order: string[] } of internal node IDs, top
  * first. Assigns sequential display_order values and returns the updated list.
  */
 export async function handleAdminNodeReorder(request: Request, env: Env): Promise<Response> {
@@ -256,7 +258,7 @@ export async function handleAdminNodeEvents(request: Request, env: Env): Promise
   const url = new URL(request.url);
   const nodeID = url.searchParams.get("node")?.trim() || "";
   if (!nodeID) return json({ error: "node_required" }, { status: 400 });
-  const node = await getAdminNode(env.DB, nodeID);
+  const node = await getAdminNodeBySlug(env.DB, nodeID);
   if (!node) return json({ error: "node_not_found" }, { status: 404 });
   const limitRaw = Number(url.searchParams.get("limit") || "50");
   const limit = Number.isFinite(limitRaw) ? Math.min(200, Math.max(1, Math.trunc(limitRaw))) : 50;
@@ -273,7 +275,7 @@ export async function handleAdminNodeInitToken(request: Request, env: Env): Prom
   const nodeID = body.node_id?.trim() || "";
   if (!nodeID) return json({ error: "node_id_required" }, { status: 400 });
 
-  const node = await getAdminNode(env.DB, nodeID);
+  const node = await getAdminNodeBySlug(env.DB, nodeID);
   if (!node) return json({ error: "node_not_found" }, { status: 404 });
 
   const init = await issueNodeInitToken(env.DB, node.internal_id);
@@ -313,7 +315,7 @@ export async function handleAdminNodeCheck(request: Request, env: Env): Promise<
   if (auth) return auth;
   if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
   const body = await readJSON<{ id?: string; domain?: string; port?: number }>(request);
-  const node = body.id ? await getAdminNode(env.DB, body.id) : null;
+  const node = body.id ? await getAdminNodeBySlug(env.DB, body.id) : null;
   const domain = (node?.domain || body.domain || "").trim();
   if (!domain) return json({ error: "id_or_domain_required" }, { status: 400 });
   const port = node?.port ?? body.port ?? 443;
@@ -365,10 +367,20 @@ export async function handleAdminNodeDNS(request: Request, env: Env): Promise<Re
     domainV4: body.domain_v4,
     domainV6: body.domain_v6,
   };
-  const records = [];
-  for (const record of dnsRecordsForNode({ ...input, ipv4: body.ipv4, ipv6: body.ipv6 })) {
-    records.push(await upsertDNSRecord(credentials.token, credentials.zoneID, record));
-  }
+  if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
+  const db = env.DB;
+  const node = await getAdminNodeBySlug(db, nodeID);
+  const records = await withNodeDNSLock(db, node?.internal_id ?? `draft:${nodeID}`, async (deadline) => {
+    const pending = node && await pendingNodeDNS(db, node.internal_id);
+    const written = [];
+    for (const record of dnsRecordsForNode({ ...input, ipv4: body.ipv4, ipv6: body.ipv6 })) {
+      written.push(await upsertDNSRecord(credentials.token, credentials.zoneID, record, deadline));
+    }
+    // An explicit write supersedes only the retry observed before it began.
+    if (node && pending) await clearPendingNodeDNS(db, node.internal_id, pending.info);
+    return written;
+  });
+  if (!records) return json({ error: "node_dns_busy" }, { status: 409 });
   return json({ domains: nodeDomainsFromBases(input), records });
 }
 

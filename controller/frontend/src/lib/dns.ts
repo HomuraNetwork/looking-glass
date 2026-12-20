@@ -23,7 +23,7 @@ export function buildCloudflareDNSURL(name: string, type: DNSRecordType): string
   return `https://cloudflare-dns.com/dns-query?${params.toString()}`;
 }
 
-export async function resolveFrontendDNS(target: string, ipver: string, fetcher: DNSFetch = fetch): Promise<FrontendDNSResult> {
+export async function resolveFrontendDNS(target: string, ipver: string, fetcher: DNSFetch = fetch, signal?: AbortSignal): Promise<FrontendDNSResult> {
   const normalizedTarget = target.trim();
   if (!normalizedTarget || isIPAddress(normalizedTarget)) {
     return { lines: [], answers: normalizedTarget ? [normalizedTarget] : [], skipped: true };
@@ -38,7 +38,7 @@ export async function resolveFrontendDNS(target: string, ipver: string, fetcher:
     try {
       const response = await fetcher(buildCloudflareDNSURL(normalizedTarget, type), {
         headers: { accept: "application/dns-json" },
-        signal: AbortSignal.timeout(5000),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
       });
       if (!response.ok) {
         lines.push(`  ${type} lookup failed: http ${response.status}`);
