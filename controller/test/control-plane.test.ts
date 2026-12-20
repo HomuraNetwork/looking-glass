@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import type { Env } from "../src/config";
 import worker from "../src/index";
+import { getAdminNode } from "../src/db";
+import { acquireTaskLock, releaseTaskLock } from "../src/task-lock";
 import { buildSignedConfig } from "../src/enroll";
 import { base64URLToBytes, bytesToBase64URL, sha256Hex, signCompact } from "../src/signing";
 
@@ -3255,6 +3257,46 @@ describe("minimal control plane", () => {
     expect(dnsCallsAfterPull).toBeGreaterThan(dnsCallsAfterBootstrap);
 
     vi.unstubAllGlobals();
+  });
+
+  it("rejects a busy auto-DNS edit before saving and accepts it once the lock is released", async () => {
+    const db = memoryD1();
+    const { headers } = await setupAdmin(db);
+    await seedControlPlaneSecrets(db, { dns: true });
+    await seedDnsControlSettings(db);
+    await insertProjectSetting(db, "dns", { base: "new.example.net", v4_base: "", v6_base: "", single_base: true });
+    const before = await getAdminNode(db, "testnode01");
+    expect(before).not.toBeNull();
+    const save = () => worker.fetch(new Request("http://worker.test/api/admin/nodes", {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "testnode01", display_name: "Edited", domain: "ignored.example.net",
+        public_ipv4: "203.0.113.42", auto_dns: true,
+      }),
+    }), { ...env, DB: db });
+    const lock = "node-dns:testnode01";
+    const fence = await acquireTaskLock(db, lock, 180);
+    expect(fence).not.toBeNull();
+    const outbound = vi.fn(async () => Response.json({ success: true, result: [] }));
+    vi.stubGlobal("fetch", outbound);
+    try {
+      const busy = await save();
+      expect(busy.status).toBe(409);
+      expect(await busy.json()).toMatchObject({ error: "node_dns_busy" });
+      expect(await getAdminNode(db, "testnode01")).toEqual(before);
+      expect(outbound).not.toHaveBeenCalled();
+
+      await releaseTaskLock(db, lock, fence!);
+      const accepted = await save();
+      expect(accepted.status).toBe(200);
+      expect(await accepted.json()).toMatchObject({
+        node: { display_name: "Edited", domain: "testnode01.new.example.net", config_version: before!.config_version + 1 },
+        dns: { records: expect.arrayContaining([expect.objectContaining({ type: "A", content: "203.0.113.42" })]) },
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("syncs DNS automatically when admin saves a generated-domain node", async () => {

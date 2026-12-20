@@ -1,7 +1,7 @@
 import { Env } from "./config";
 import { acquireTaskLock, releaseTaskLock } from "./task-lock";
 import type { SqlDatabase } from "./runtime";
-import { getAdminNode, PublicNode } from "./db";
+import { getAdminNode, type NodeUpsert, PublicNode, upsertNode } from "./db";
 import { deleteDNSRecord, type DNSRecord, upsertDNSRecord } from "./dns";
 import { RequestError } from "./http";
 import { workerWarn } from "./log";
@@ -180,6 +180,22 @@ async function flushPendingDNS(db: SqlDatabase, id: string, credentials: Credent
     }
     return result;
   });
+}
+
+export async function upsertNodeWithDNS(db: SqlDatabase, input: NodeUpsert, credentials: Credentials) {
+  // Reserve the ID for creates too, so a busy lock always means nothing was saved.
+  const id = input.internal_id ?? crypto.randomUUID();
+  const result = await withNodeDNSLock(db, id, async (deadline) => {
+    const previous = input.internal_id ? await getAdminNode(db, id) : null;
+    if (input.internal_id && !previous) throw new RequestError(404, "node_not_found");
+    await upsertNode(db, { ...input, internal_id: id });
+    const current = await getAdminNode(db, id);
+    if (!current) throw new RequestError(404, "node_not_found");
+    const dns = await writeNodeDNS(credentials, recordsFromSavedNode(current), previous, deadline);
+    return { node: current, dns };
+  });
+  if (!result) throw new RequestError(409, "node_dns_busy");
+  return result;
 }
 
 export async function syncNodeDNS(env: Env, node: PublicNode, oldNode: PublicNode | null) {

@@ -10,7 +10,7 @@ import { json, methodNotAllowed, readJSON, RequestError } from "./http";
 import { activeNodeInitToken, issueNodeInitToken } from "./node-tokens";
 import { getAgentInstallConfig, agentReleaseInfo, buildNodeInitPayload } from "./agent-download";
 import { fetchNode, nodeOrigin } from "./node-transport";
-import { syncManualNodeDNS, syncNodeDNS } from "./node-ip";
+import { syncManualNodeDNS, upsertNodeWithDNS } from "./node-ip";
 import { latestAvailabilityByNode, listNodeEvents } from "./node-events";
 import { reportNodeAvailable, reportNodeUnavailable } from "./availability";
 import { triggerNodeSync } from "./node-trigger";
@@ -67,7 +67,8 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
   if (body.buy_url !== undefined && !isSafePublicLink(body.buy_url)) {
     return json({ error: "invalid_node_action_url" }, { status: 400 });
   }
-  if (body.auto_dns === true && !(await dnsCredentials(env))) return json({ error: "dns_config_required" }, { status: 503 });
+  const credentials = body.auto_dns === true ? await dnsCredentials(env) : null;
+  if (body.auto_dns === true && !credentials) return json({ error: "dns_config_required" }, { status: 503 });
   const oldNode = body.internal_id
     ? await getAdminNode(env.DB, body.internal_id)
     : await getAdminNodeBySlug(env.DB, nodeSlug);
@@ -88,7 +89,7 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
         })
       : null;
 
-  const node = await upsertNode(env.DB, {
+  const input: NodeUpsert = {
     create_only: body.create_only === true,
     internal_id: oldNode?.internal_id,
     id: nodeSlug,
@@ -113,7 +114,11 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
     dynamic_ip: body.dynamic_ip,
     ...(typeof body.display_order === "number" || body.display_order === null ? { display_order: body.display_order } : {}),
     features: body.features,
-  }).catch((error: unknown) => {
+  };
+  const save = credentials
+    ? upsertNodeWithDNS(env.DB, input, credentials)
+    : upsertNode(env.DB, input).then((node) => ({ node, dns: undefined }));
+  const { node, dns } = await save.catch((error: unknown) => {
     // UNIQUE violations (slug/domain) are client errors, not crashes.
     if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
       const column = error.message.split("UNIQUE constraint failed:")[1]?.trim() || "";
@@ -121,8 +126,7 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
     }
     throw error;
   });
-  const saved = (await getAdminNode(env.DB, node.internal_id)) ?? node;
-  const dns = body.auto_dns === true ? await syncNodeDNS(env, saved, oldNode) : undefined;
+  const saved = credentials ? node : (await getAdminNode(env.DB, node.internal_id)) ?? node;
   const init = oldNode ? null : await issueNodeInitToken(env.DB, saved.internal_id);
   const install = init ? await getAgentInstallConfig(env.DB) : null;
   // Nudge the node so a config change takes effect promptly; failures are
