@@ -5,12 +5,12 @@ import { deleteNode, getAdminNode, getAdminNodeBySlug, listAdminNodes, NodeUpser
 import { workerLog } from "./log";
 import { importManagedCertificateBundles, listAdminManagedCertificates, nodeCertificateStates, syncManagedCertificatesToNodes } from "./certificates";
 import { getDNSSettings, saveDNSSettings } from "./dns-settings";
-import { dnsRecordsForNode, nodeDomainsFromBases, upsertDNSRecord } from "./dns";
+import { dnsRecordsForNode, nodeDomainsFromBases } from "./dns";
 import { json, methodNotAllowed, readJSON, RequestError } from "./http";
 import { activeNodeInitToken, issueNodeInitToken } from "./node-tokens";
 import { getAgentInstallConfig, agentReleaseInfo, buildNodeInitPayload } from "./agent-download";
 import { fetchNode, nodeOrigin } from "./node-transport";
-import { clearPendingNodeDNS, pendingNodeDNS, syncNodeDNS, withNodeDNSLock } from "./node-ip";
+import { syncManualNodeDNS, syncNodeDNS } from "./node-ip";
 import { latestAvailabilityByNode, listNodeEvents } from "./node-events";
 import { reportNodeAvailable, reportNodeUnavailable } from "./availability";
 import { triggerNodeSync } from "./node-trigger";
@@ -370,16 +370,8 @@ export async function handleAdminNodeDNS(request: Request, env: Env): Promise<Re
   if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
   const db = env.DB;
   const node = await getAdminNodeBySlug(db, nodeID);
-  const records = await withNodeDNSLock(db, node?.internal_id ?? `draft:${nodeID}`, async (deadline) => {
-    const pending = node && await pendingNodeDNS(db, node.internal_id);
-    const written = [];
-    for (const record of dnsRecordsForNode({ ...input, ipv4: body.ipv4, ipv6: body.ipv6 })) {
-      written.push(await upsertDNSRecord(credentials.token, credentials.zoneID, record, deadline));
-    }
-    // An explicit write supersedes only the retry observed before it began.
-    if (node && pending) await clearPendingNodeDNS(db, node.internal_id, pending.info);
-    return written;
-  });
+  const desired = dnsRecordsForNode({ ...input, ipv4: body.ipv4, ipv6: body.ipv6 });
+  const records = await syncManualNodeDNS(db, node?.internal_id ?? `draft:${nodeID}`, credentials, desired);
   if (!records) return json({ error: "node_dns_busy" }, { status: 409 });
   return json({ domains: nodeDomainsFromBases(input), records });
 }

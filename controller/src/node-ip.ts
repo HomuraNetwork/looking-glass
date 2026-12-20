@@ -2,7 +2,7 @@ import { Env } from "./config";
 import { acquireTaskLock, releaseTaskLock } from "./task-lock";
 import type { SqlDatabase } from "./runtime";
 import { getAdminNode, PublicNode } from "./db";
-import { deleteDNSRecord, upsertDNSRecord } from "./dns";
+import { deleteDNSRecord, type DNSRecord, upsertDNSRecord } from "./dns";
 import { RequestError } from "./http";
 import { workerWarn } from "./log";
 import { getStringProjectSetting } from "./project-settings";
@@ -97,7 +97,7 @@ export async function syncNodePublicIPs(env: Env, nodeID: string, report: NodeIP
 
 type Credentials = { token: string; zoneID: string };
 
-export async function withNodeDNSLock<T>(db: SqlDatabase, id: string, write: (deadline: number) => Promise<T>): Promise<T | undefined> {
+async function withNodeDNSLock<T>(db: SqlDatabase, id: string, write: (deadline: number) => Promise<T>): Promise<T | undefined> {
   const name = `node-dns:${id}`;
   const fence = await acquireTaskLock(db, name, 180);
   if (fence === null) return undefined;
@@ -124,13 +124,41 @@ export async function retryPendingNodeDNS(env: Env): Promise<void> {
   }
 }
 
-export async function pendingNodeDNS(db: SqlDatabase, id: string) {
-  return db.prepare("SELECT info FROM node_events WHERE id = ? AND type = 'dns_pending'")
+async function pendingNodeDNS(db: SqlDatabase, id: string) {
+  const row = await db.prepare("SELECT info FROM node_events WHERE id = ? AND type = 'dns_pending'")
     .bind(`dns_pending:${id}`).first<{ info: string }>();
+  if (!row) return null;
+  // Legacy markers are plain arrays. Keep the original snapshot for validation
+  // even if an explicit admin write has already covered some of its keys.
+  const intent = JSON.parse(row.info);
+  const records: DNSRecord[] = Array.isArray(intent) ? intent : intent.records;
+  const keys: string[] = intent.keysToRetry ?? records.map(dnsRecordKey);
+  return { info: row.info, records, keys };
 }
 
-export async function clearPendingNodeDNS(db: SqlDatabase, id: string, info: string) {
+async function clearPendingNodeDNS(db: SqlDatabase, id: string, info: string) {
   return db.prepare("DELETE FROM node_events WHERE id = ? AND info = ?").bind(`dns_pending:${id}`, info).run();
+}
+
+export async function syncManualNodeDNS(db: SqlDatabase, id: string, credentials: Credentials, desired: DNSRecord[]) {
+  return withNodeDNSLock(db, id, async (deadline) => {
+    const pending = await pendingNodeDNS(db, id);
+    const written = [];
+    for (const record of desired) {
+      written.push(await upsertDNSRecord(credentials.token, credentials.zoneID, record, deadline));
+    }
+    if (!pending) return written;
+    const covered = new Set(desired.map(dnsRecordKey));
+    const keysToRetry = pending.keys.filter((key) => !covered.has(key));
+    if (!keysToRetry.length) {
+      await clearPendingNodeDNS(db, id, pending.info);
+    } else if (keysToRetry.length < pending.keys.length) {
+      const info = JSON.stringify({ attempt: crypto.randomUUID(), records: pending.records, keysToRetry });
+      await db.prepare("UPDATE node_events SET info = ? WHERE id = ? AND info = ?")
+        .bind(info, `dns_pending:${id}`, pending.info).run();
+    }
+    return written;
+  });
 }
 
 async function flushPendingDNS(db: SqlDatabase, id: string, credentials: Credentials) {
@@ -142,11 +170,10 @@ async function flushPendingDNS(db: SqlDatabase, id: string, credentials: Credent
       const pending = await pendingNodeDNS(db, id);
       if (!pending) break;
       const node = await getAdminNode(db, id);
-      const intent = JSON.parse(pending.info);
-      // Older markers contain just the array of records.
-      const records = Array.isArray(intent) ? intent : intent.records;
-      if (node && JSON.stringify(recordsFromSavedNode(node)) === JSON.stringify(records)) {
-        result = await writeNodeDNS(credentials, node, null, deadline);
+      const current = node && recordsFromSavedNode(node);
+      if (current && JSON.stringify(current) === JSON.stringify(pending.records)) {
+        const desired = current.filter((record) => pending.keys.includes(dnsRecordKey(record)));
+        result = await writeNodeDNS(credentials, desired, null, deadline);
       }
       const removed = await clearPendingNodeDNS(db, id, pending.info);
       if (removed.meta?.changes) break;
@@ -163,14 +190,13 @@ export async function syncNodeDNS(env: Env, node: PublicNode, oldNode: PublicNod
   const result = await withNodeDNSLock(db, node.internal_id, async (deadline) => {
     const current = await getAdminNode(db, node.internal_id);
     if (!current) return null;
-    return writeNodeDNS(credentials, current, oldNode, deadline);
+    return writeNodeDNS(credentials, recordsFromSavedNode(current), oldNode, deadline);
   });
   if (result === undefined) throw new RequestError(409, "node_dns_busy");
   return result;
 }
 
-async function writeNodeDNS(credentials: Credentials, node: PublicNode, oldNode: PublicNode | null, deadline: number) {
-  const desired = recordsFromSavedNode(node);
+async function writeNodeDNS(credentials: Credentials, desired: ReturnType<typeof recordsFromSavedNode>, oldNode: PublicNode | null, deadline: number) {
   const records: Array<{ type: "A" | "AAAA"; name: string; content: string; action: string }> = [];
   for (const record of desired) {
     records.push(await upsertDNSRecord(credentials.token, credentials.zoneID, record, deadline) as { type: "A" | "AAAA"; name: string; content: string; action: string });
@@ -199,7 +225,7 @@ function recordsFromSavedNode(node: Pick<PublicNode, "domain" | "domain_v4" | "d
   return records;
 }
 
-function dnsRecordKey(record: Pick<{ type: "A" | "AAAA"; name: string }, "type" | "name">): string {
+function dnsRecordKey(record: Pick<DNSRecord, "type" | "name">): string {
   return `${record.type}:${record.name}`;
 }
 

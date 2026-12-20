@@ -4,7 +4,7 @@ import type { Env } from "../src/config";
 import { applyMigrations } from "../src/db-bootstrap";
 import { upsertNode } from "../src/db";
 import { upsertDNSRecord } from "../src/dns";
-import { retryPendingNodeDNS, syncNodePublicIPs } from "../src/node-ip";
+import { retryPendingNodeDNS, syncManualNodeDNS, syncNodePublicIPs } from "../src/node-ip";
 import { wrapSqliteDatabase } from "./sqlite";
 
 vi.mock("../src/dns", () => ({ upsertDNSRecord: vi.fn(), deleteDNSRecord: vi.fn() }));
@@ -68,5 +68,23 @@ describe("dynamic DNS recovery", () => {
     await retryPendingNodeDNS(env);
     expect(dns.mock.calls[3][2].content).toBe(latest);
     expect(await pending()).toBeNull();
+  });
+
+  it("keeps retries for records outside a manual DNS write", async () => {
+    const database = wrapSqliteDatabase(new DatabaseSync(":memory:"));
+    await applyMigrations(database);
+    const env = { DB: database } as Env;
+    const node = await upsertNode(database, {
+      id: "edge", display_name: "Edge", domain: "edge.example.com", domain_v4: "v4.example.com", dynamic_ip: true,
+    });
+    const dns = vi.mocked(upsertDNSRecord).mockReset().mockRejectedValueOnce(new Error("outage"));
+    await syncNodePublicIPs(env, node.internal_id, { publicIPv4: "8.8.8.8" });
+    const credentials = { token: "test", zoneID: "zone" };
+    await syncManualNodeDNS(database, node.internal_id, credentials, [{ type: "A", name: "draft.example.com", content: "1.1.1.1" }]);
+    await syncManualNodeDNS(database, node.internal_id, credentials, [{ type: "A", name: "edge.example.com", content: "9.9.9.9" }]);
+    dns.mockClear();
+    await retryPendingNodeDNS(env);
+    expect(dns.mock.calls.map((call) => call[2])).toEqual([{ type: "A", name: "v4.example.com", content: "8.8.8.8" }]);
+    expect((await database.prepare("SELECT id FROM node_events WHERE type = 'dns_pending'").all()).results).toEqual([]);
   });
 });
