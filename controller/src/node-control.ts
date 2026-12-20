@@ -3,7 +3,7 @@ import { autoAdvanceCertificateIssuance } from "./acme";
 import { recordDownloadUse } from "./audit";
 import { validateP256PublicKeyBase64URL } from "./certificate-encryption";
 import { syncManagedCertificateToNode } from "./certificates";
-import { getAdminNode } from "./db";
+import { enrolledFeatures, getAdminNode } from "./db";
 import { buildSignedConfig } from "./enroll";
 import { json, methodNotAllowed, readJSON } from "./http";
 import { workerError, workerWarn } from "./log";
@@ -85,6 +85,7 @@ async function bootstrapNodeConfig(request: Request, env: Env): Promise<Response
            build_id = ?,
            capabilities = ?,
            config_version = config_version + 1,
+           config_applied_version = NULL,
            updated_at = ?
        WHERE id = ?`,
       ).bind(
@@ -92,7 +93,7 @@ async function bootstrapNodeConfig(request: Request, env: Env): Promise<Response
         body.agent_encryption_public_key,
         body.version || null,
         body.build_id || null,
-        JSON.stringify(Array.isArray(body.capabilities) ? body.capabilities : []),
+        JSON.stringify(enrolledFeatures(node.features, body.capabilities)),
         Math.floor(Date.now() / 1000),
         consumed.nodeID,
       ),
@@ -180,8 +181,8 @@ async function recordHeartbeat(env: Env, nodeID: string, url: URL): Promise<void
       .run();
   }
   const appliedConfig = Number(url.searchParams.get("config_version") || "");
-  if (Number.isFinite(appliedConfig) && appliedConfig > 0) {
-    await env.DB!.prepare("UPDATE nodes SET config_applied_version = ? WHERE id = ? AND (config_applied_version IS NULL OR config_applied_version < ?)")
+  if (Number.isSafeInteger(appliedConfig) && appliedConfig > 0) {
+    await env.DB!.prepare("UPDATE nodes SET config_applied_version = ? WHERE id = ? AND config_applied_version IS NOT ?")
       .bind(appliedConfig, nodeID, appliedConfig)
       .run();
   }

@@ -43,6 +43,24 @@ describe("LGTerminal challenge interaction", () => {
     expect(JSON.parse(String((live as [RequestInfo | URL, RequestInit])[1].body))).toMatchObject({ node: "n1", turnstile_token: "challenge-token" });
   });
 
+  it("keeps a split ping summary and selects the literal address family", async () => {
+    await act(async () => root.render(createElement(LGTerminal, { node: { id: "n1", domain: "n1.example" } })));
+    const input = container.querySelector("input#target") as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "2606:4700:4700::1111");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => (container.querySelector('button[aria-label="Run Looking Glass job"]') as HTMLButtonElement).click());
+    const socket = FakeWebSocket.instances[0];
+    expect(JSON.parse(socket.sent[0]).ipver).toBe("ipv6");
+    for (const line of ["5 packets transmitted, 5 received, 0% packet loss", "rtt min/avg/max/mdev = 1/2/3/1 ms"]) {
+      await act(async () => { socket.onmessage?.({ data: JSON.stringify({ stream: "stdout", line }) } as MessageEvent); });
+    }
+    await act(async () => { socket.onmessage?.({ data: '{"stream":"control","event":"complete"}' } as MessageEvent); });
+    expect(container.textContent).toContain("0% packet loss");
+    expect(container.textContent).toContain("1/2/3/1 ms");
+  });
+
   it("leaves the running state when the worker stops the job at the guard", async () => {
     await act(async () => root.render(createElement(LGTerminal, { node: { id: "n1", domain: "n1.example", has_ipv4: true, has_ipv6: true } })));
     const input = container.querySelector("input#target") as HTMLInputElement;

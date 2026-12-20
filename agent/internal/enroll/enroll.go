@@ -125,7 +125,7 @@ func (c *Client) EnrollOnce(ctx context.Context) (Response, error) {
 		return Response{}, err
 	}
 	if out.Status == "active" {
-		if err := c.StoreConfig(out.Config); err != nil {
+		if err := c.storeVerifiedConfig(out.Config, out.NodeID); err != nil {
 			return Response{}, err
 		}
 	}
@@ -174,10 +174,13 @@ func (c *Client) BootstrapOnce(ctx context.Context) (BootstrapResponse, error) {
 	if out.NodeToken == "" {
 		return BootstrapResponse{}, fmt.Errorf("bootstrap response missing node token")
 	}
+	if err := verifyCandidate(out.Config, out.NodeID); err != nil {
+		return BootstrapResponse{}, err
+	}
 	if err := c.StoreNodeToken(out.NodeToken); err != nil {
 		return BootstrapResponse{}, err
 	}
-	if err := c.StoreConfig(out.Config); err != nil {
+	if err := c.writeConfig(out.Config); err != nil {
 		return BootstrapResponse{}, err
 	}
 	return out, nil
@@ -199,12 +202,10 @@ func (c *Client) PullConfig(ctx context.Context) (config.SignedBundle, error) {
 	if runtime.BuildID != "" && runtime.BuildID != "unknown" {
 		params.Set("build_id", runtime.BuildID)
 	}
-	// Report the config revision this agent is currently serving so the
-	// controller can tell whether it has picked up the latest config (the
-	// config analogue of cert_bundle_id acknowledgement). Stored at
-	// config.json by StoreConfig.
-	if applied := storedConfigVersion(c.cfg.DataDir); applied > 0 {
-		params.Set("config_version", strconv.FormatInt(applied, 10))
+	// A background pull can stage a newer bundle on disk while the running
+	// handlers still use the startup configuration.
+	if active := c.cfg.RemoteBundle; active != nil && active.NodeID == c.cfg.NodeID && active.Version > 0 {
+		params.Set("config_version", strconv.FormatInt(active.Version, 10))
 	}
 	// Announce process start exactly once per process, on the first pull.
 	if startAnnounced.CompareAndSwap(false, true) {
@@ -375,7 +376,25 @@ type certificateEnvelope struct {
 	Ciphertext string `json:"ciphertext"`
 }
 
+func verifyCandidate(bundle config.SignedBundle, nodeID string) error {
+	if nodeID == "" || bundle.Domain == "" {
+		return fmt.Errorf("incomplete controller configuration")
+	}
+	return config.VerifySignedBundle(bundle, nodeID, time.Now())
+}
+
 func (c *Client) StoreConfig(bundle config.SignedBundle) error {
+	return c.storeVerifiedConfig(bundle, c.cfg.NodeID)
+}
+
+func (c *Client) storeVerifiedConfig(bundle config.SignedBundle, nodeID string) error {
+	if err := verifyCandidate(bundle, nodeID); err != nil {
+		return fmt.Errorf("verify controller configuration: %w", err)
+	}
+	return c.writeConfig(bundle)
+}
+
+func (c *Client) writeConfig(bundle config.SignedBundle) error {
 	if err := os.MkdirAll(c.cfg.DataDir, 0o700); err != nil {
 		return err
 	}
@@ -426,15 +445,4 @@ func LoadStoredConfig(dataDir string) (config.SignedBundle, error) {
 		return config.SignedBundle{}, err
 	}
 	return out, nil
-}
-
-// storedConfigVersion is the version of the most recently stored signed config
-// bundle, or 0 when none is stored yet. It is what the agent reports back as
-// the config revision it is serving.
-func storedConfigVersion(dataDir string) int64 {
-	stored, err := LoadStoredConfig(dataDir)
-	if err != nil {
-		return 0
-	}
-	return stored.Version
 }

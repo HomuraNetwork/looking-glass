@@ -1,7 +1,7 @@
 import { recordDownloadLink, recordDownloadLinkExtension, recordOperation } from "./audit";
 import { Env } from "./config";
 import { challengeError, challengeStatusCode, createChallengeVerifier } from "./challenge";
-import { getNode } from "./db";
+import { getNode, nodeTaskError } from "./db";
 import { clientIP, json, readJSON } from "./http";
 import { inspectJobTarget } from "./ip-guard";
 import { normalizeJobCount } from "./job-options";
@@ -43,6 +43,8 @@ export async function handleLiveSession(request: Request, env: Env): Promise<Res
   if (!body.node) return json({ error: "node_required" }, { status: 400 });
   const node = await getNode(env.DB, body.node);
   if (!node) return json({ error: "node_not_found" }, { status: 404 });
+  const denied = nodeTaskError(node);
+  if (denied) return json({ error: denied }, { status: 403 });
   const internalNodeID = node.internal_id;
   const challenge = await createChallengeVerifier(env.DB).verify({
     token: body.turnstile_token,
@@ -96,6 +98,8 @@ export async function handleDownloadToken(request: Request, env: Env): Promise<R
   if (body.size && !allowedSizes.has(body.size)) return json({ error: "invalid_size" }, { status: 400 });
   const node = await getNode(env.DB, body.node);
   if (!node) return json({ error: "node_not_found" }, { status: 404 });
+  const denied = nodeTaskError(node, "download");
+  if (denied) return json({ error: denied }, { status: 403 });
   const internalNodeID = node.internal_id;
   const challenge = await createChallengeVerifier(env.DB).verify({
     token: body.turnstile_token,
@@ -163,6 +167,8 @@ export async function handleDownloadTokenExtend(request: Request, env: Env): Pro
   if (!body.node || !body.link_id || !body.token) return json({ error: "download_link_required" }, { status: 400 });
   const node = await getNode(env.DB, body.node);
   if (!node) return json({ error: "node_not_found" }, { status: 404 });
+  const denied = nodeTaskError(node, "download");
+  if (denied) return json({ error: denied }, { status: 403 });
   const internalNodeID = node.internal_id;
   const ip = clientIP(request);
   const clientHash = (await sha256Hex(ip)).slice(0, 16);
@@ -259,6 +265,8 @@ export async function handleJobToken(request: Request, env: Env): Promise<Respon
   if (!allowedTools.has(body.tool)) return json({ error: "invalid_tool" }, { status: 400 });
   const node = await getNode(env.DB, body.node);
   if (!node) return json({ error: "node_not_found" }, { status: 404 });
+  const denied = nodeTaskError(node, body.tool);
+  if (denied) return json({ error: denied }, { status: 403 });
   const internalNodeID = node.internal_id;
   const challenge = await createChallengeVerifier(env.DB).verify({
     token: body.turnstile_token,

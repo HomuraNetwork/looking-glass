@@ -20,12 +20,8 @@ import type { SqlDatabase } from "./runtime";
  * State is only written on a flip, so the event table stays small.
  */
 
-/**
- * last_seen_at freshness that still counts as "the agent is running": within
- * this window a probe failure is attributed to a missing/invalid certificate
- * rather than an offline agent.
- */
-export const AGENT_FRESH_WINDOW_SECONDS = 10 * 60;
+/** Allow the default 45-minute healthy poll plus some scheduling delay. */
+export const AGENT_FRESH_WINDOW_SECONDS = 60 * 60;
 
 export interface ProbeResult {
   checked: number;
@@ -54,17 +50,17 @@ async function probeNode(domain: string, port = 443): Promise<boolean> {
       path: "/generate_204",
       init: { signal: AbortSignal.timeout(5000) },
     });
-    return response.status === 204 || response.status === 200;
+    return response.status === 204;
   } catch {
     return false;
   }
 }
 
-/** Distinguish "alive but unusable" (missing cert) from "agent offline". */
+/** A failed HTTP probe alone cannot diagnose a certificate problem. */
 async function failureReason(env: Env, nodeID: string, now: number): Promise<string> {
   const row = await env.DB!.prepare("SELECT last_seen_at FROM nodes WHERE id = ?").bind(nodeID).first<{ last_seen_at: number | null }>();
   const seen = row?.last_seen_at ?? null;
-  if (seen !== null && now - seen <= AGENT_FRESH_WINDOW_SECONDS) return "cert_invalid";
+  if (seen !== null && now - seen <= AGENT_FRESH_WINDOW_SECONDS) return "unreachable";
   return "agent_offline";
 }
 

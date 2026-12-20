@@ -190,7 +190,7 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
   async function handleDelete(node: AdminNode) {
     setBusy(`delete:${node.id}`);
     try {
-      await deleteAdminNode(node.id);
+      await deleteAdminNode(node.internal_id ?? node.id);
       setDeleteTarget(null);
       onRefresh();
       onSaved(`deleted ${node.id}`);
@@ -740,6 +740,8 @@ function offlineLabel(reason: string): string {
   switch (reason) {
     case "cert_invalid":
       return "no valid cert";
+    case "unreachable":
+      return "unreachable";
     case "agent_offline":
       return "offline";
     default:

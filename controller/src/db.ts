@@ -89,6 +89,7 @@ interface AdminNodeRow extends NodeRow {
 }
 
 export interface NodeUpsert {
+  create_only?: boolean;
   internal_id?: string;
   id: string;
   domain: string;
@@ -129,6 +130,17 @@ export async function listNodes(db: SqlDatabase): Promise<PublicNode[]> {
   return result.results.map(nodeRowToPublic);
 }
 
+export function nodeTaskError(node: PublicNode, feature?: string): string | null {
+  if (node.maintenance) return "node_maintenance";
+  if (feature && !node.features.includes(feature)) return "feature_disabled";
+  return null;
+}
+
+/** Re-enrollment can narrow the operator's choices, never turn tools back on. */
+export function enrolledFeatures(configured: string[], reported?: string[]): string[] {
+  return Array.isArray(reported) ? configured.filter((name) => reported.includes(name)) : configured;
+}
+
 export async function getNode(db: SqlDatabase | undefined, nodeID: string): Promise<PublicNode | null> {
   if (!db) return null;
   const row = await db
@@ -139,9 +151,10 @@ export async function getNode(db: SqlDatabase | undefined, nodeID: string): Prom
               profile_id, capabilities, maintenance, dynamic_ip, node_profiles.config_json AS profile_config_json
        FROM nodes
        LEFT JOIN node_profiles ON node_profiles.id = COALESCE(nodes.profile_id, 'default')
-       WHERE (nodes.id = ? OR nodes.slug = ?) AND enabled = 1 AND hidden = 0 AND agent_public_key IS NOT NULL`,
+       WHERE (nodes.id = ? OR nodes.slug = ?) AND enabled = 1 AND hidden = 0 AND agent_public_key IS NOT NULL
+       ORDER BY CASE WHEN nodes.id = ? THEN 0 ELSE 1 END LIMIT 1`,
     )
-    .bind(nodeID, nodeID)
+    .bind(nodeID, nodeID, nodeID)
     .first<NodeRow>();
   return row ? nodeRowToPublic(row) : null;
 }
@@ -173,9 +186,10 @@ export async function getAdminNode(db: SqlDatabase | undefined, nodeID: string):
               node_profiles.config_json AS profile_config_json
        FROM nodes
        LEFT JOIN node_profiles ON node_profiles.id = COALESCE(nodes.profile_id, 'default')
-       WHERE nodes.id = ? OR nodes.slug = ?`,
+       WHERE nodes.id = ? OR nodes.slug = ?
+       ORDER BY CASE WHEN nodes.id = ? THEN 0 ELSE 1 END LIMIT 1`,
     )
-    .bind(nodeID, nodeID)
+    .bind(nodeID, nodeID, nodeID)
     .first<AdminNodeRow>();
   return row ? nodeRowToAdmin(row) : null;
 }
@@ -183,9 +197,9 @@ export async function getAdminNode(db: SqlDatabase | undefined, nodeID: string):
 export async function upsertNode(db: SqlDatabase, input: NodeUpsert): Promise<PublicNode> {
   const now = Math.floor(Date.now() / 1000);
   const slug = normalizeNodeSlug(input.id);
-  const existing = input.internal_id ? await getAdminNode(db, input.internal_id) : await getAdminNode(db, slug);
+  const existing = input.create_only ? null : await getAdminNode(db, input.internal_id || slug);
   const profileID = input.profile_id ?? "default";
-  const features = input.features && input.features.length > 0 ? input.features : await defaultFeaturesForProfile(db, profileID);
+  const features = input.features ?? existing?.features ?? await defaultFeaturesForProfile(db, profileID);
   const row = {
     id: existing?.internal_id ?? (input.internal_id?.trim() || crypto.randomUUID()),
     slug,
@@ -276,38 +290,14 @@ export async function upsertNode(db: SqlDatabase, input: NodeUpsert): Promise<Pu
     return (await getNode(db, row.id)) ?? nodeRowToPublic(row);
   }
 
-  // Race-safe create: a concurrent double-create must upsert instead of
-  // colliding on the primary key and returning a 500.
+  // A concurrent create must hit the unique constraint, never overwrite a node.
   await db
     .prepare(
       `INSERT INTO nodes (
         id, slug, domain, port, domain_v4, domain_v6, display_name, display_label, public_ipv4, public_ipv6,
         description, buy_url, buy_label, bgp_url, profile_id, enabled, hidden,
         maintenance, dynamic_ip, display_order, config_version, agent_public_key, agent_encryption_public_key, version, capabilities, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        slug = excluded.slug,
-        domain = excluded.domain,
-        port = excluded.port,
-        domain_v4 = excluded.domain_v4,
-        domain_v6 = excluded.domain_v6,
-        display_name = excluded.display_name,
-        display_label = excluded.display_label,
-        public_ipv4 = excluded.public_ipv4,
-        public_ipv6 = excluded.public_ipv6,
-        description = excluded.description,
-        buy_url = excluded.buy_url,
-        buy_label = excluded.buy_label,
-        bgp_url = excluded.bgp_url,
-        profile_id = excluded.profile_id,
-        enabled = excluded.enabled,
-        hidden = excluded.hidden,
-        maintenance = excluded.maintenance,
-        dynamic_ip = excluded.dynamic_ip,
-        display_order = excluded.display_order,
-        config_version = config_version + 1,
-        capabilities = excluded.capabilities,
-        updated_at = excluded.updated_at`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
     )
     .bind(
       row.id,
@@ -418,7 +408,8 @@ function nodeRowToAdmin(row: AdminNodeRow): AdminNode {
 export async function reorderNodes(db: SqlDatabase, orderedIDs: string[]): Promise<number> {
   const statements = orderedIDs.map((nodeID, index) =>
     db
-      .prepare("UPDATE nodes SET display_order = ?, updated_at = ? WHERE id = ? OR slug = ?")
+      .prepare(`UPDATE nodes SET display_order = ?, updated_at = ?
+                WHERE id = COALESCE((SELECT id FROM nodes WHERE id = ?), (SELECT id FROM nodes WHERE slug = ?))`)
       .bind(index + 1, Math.floor(Date.now() / 1000), nodeID, nodeID),
   );
   if (statements.length === 0) return 0;
@@ -426,8 +417,10 @@ export async function reorderNodes(db: SqlDatabase, orderedIDs: string[]): Promi
   return results.reduce((sum, result) => sum + (result.meta?.changes ?? 0), 0);
 }
 
-export async function deleteNode(db: SqlDatabase, nodeID: string): Promise<boolean> {  const now = Math.floor(Date.now() / 1000);
-  const nodesDelete = db.prepare("DELETE FROM nodes WHERE id = ? OR slug = ?").bind(nodeID, nodeID);
+export async function deleteNode(db: SqlDatabase, nodeID: string): Promise<boolean> {
+  // The caller has already resolved the public name to one immutable ID.
+  const now = Math.floor(Date.now() / 1000);
+  const nodesDelete = db.prepare("DELETE FROM nodes WHERE id = ?").bind(nodeID);
   // Revoke tokens and purge node-scoped rows atomically with the node delete
   // so a concurrent agent sync cannot resurrect orphaned references.
   // (operation_audit has no per-row cleanup: its rows expire on their own TTL.)

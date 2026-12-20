@@ -76,10 +76,39 @@ export async function syncNodePublicIPs(env: Env, nodeID: string, report: NodeIP
       dns = await syncNodeDNS(env, node, current) ?? undefined;
     } catch (error) {
       workerWarn("dns.sync_failed", { node: internalNodeID, error: error instanceof Error ? error.message : String(error) });
+      // An unchanged address will not trigger another write on the next pull.
+      // Keep at most one retry marker per node, tied to these records.
+      try {
+        await env.DB.prepare(
+          `INSERT INTO node_events (id, node_id, type, info, created_at) VALUES (?, ?, 'dns_pending', ?, ?)
+           ON CONFLICT(id) DO UPDATE SET info = excluded.info, created_at = excluded.created_at`,
+        ).bind(`dns_pending:${internalNodeID}`, internalNodeID, JSON.stringify(recordsFromSavedNode(node)), Math.floor(Date.now() / 1000)).run();
+      } catch {
+        workerWarn("dns.retry_marker_failed", { node: internalNodeID });
+      }
       dns = undefined;
     }
   }
   return { node, changed, ...(dns ? { dns } : {}) };
+}
+
+/** Retry only failed agent IP updates. Never replay obsolete DNS records. */
+export async function retryPendingNodeDNS(env: Env): Promise<void> {
+  if (!env.DB) return;
+  const pending = await env.DB.prepare("SELECT id, node_id, info FROM node_events WHERE type = 'dns_pending'").all<{
+    id: string; node_id: string; info: string;
+  }>();
+  for (const row of pending.results) {
+    try {
+      const node = await getAdminNode(env.DB, row.node_id);
+      if (node && node.internal_id === row.node_id && JSON.stringify(recordsFromSavedNode(node)) === row.info) {
+        if (!(await syncNodeDNS(env, node, null))) continue;
+      }
+      await env.DB.prepare("DELETE FROM node_events WHERE id = ? AND info = ?").bind(row.id, row.info).run();
+    } catch (error) {
+      workerWarn("dns.retry_failed", { node: row.node_id, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
 }
 
 export async function syncNodeDNS(

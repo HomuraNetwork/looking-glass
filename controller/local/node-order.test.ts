@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { applyMigrations } from "../src/db-bootstrap";
-import { listAdminNodes, listNodes, reorderNodes } from "../src/db";
+import { deleteNode, enrolledFeatures, getAdminNode, listAdminNodes, listNodes, nodeTaskError, reorderNodes, upsertNode } from "../src/db";
 import { wrapSqliteDatabase } from "./sqlite";
 
 async function db() {
@@ -23,6 +23,38 @@ async function insertNode(database: Awaited<ReturnType<typeof db>>, id: string, 
 const ids = (nodes: Array<{ id: string }>) => nodes.map((node) => node.id);
 
 describe("node display order", () => {
+  it("targets only one internal ID even when a legacy slug matches it", async () => {
+    const database = await db();
+    await insertNode(database, "a", 2);
+    await insertNode(database, "b", 3);
+    await database.prepare("UPDATE nodes SET slug = 'first' WHERE id = 'a'").run();
+    await database.prepare("UPDATE nodes SET slug = 'a' WHERE id = 'b'").run();
+    expect((await getAdminNode(database, "a"))?.internal_id).toBe("a");
+    expect(await reorderNodes(database, ["a"])).toBe(1);
+    expect(await deleteNode(database, "a")).toBe(true);
+    expect(await listAdminNodes(database)).toMatchObject([{ internal_id: "b", display_order: 3 }]);
+  });
+
+  it("distinguishes empty tools from omitted tools and rejects duplicate creates", async () => {
+    const database = await db();
+    await insertNode(database, "edge");
+    const input = { id: "edge", display_name: "Edge", domain: "edge.example.com" };
+    expect((await upsertNode(database, input)).features).toEqual(["ping"]);
+    await expect(upsertNode(database, { ...input, create_only: true })).rejects.toThrow(/UNIQUE/i);
+    expect((await upsertNode(database, { ...input, features: [] })).features).toEqual([]);
+  });
+
+  it("preserves disabled tools on enrollment and blocks new maintenance jobs", async () => {
+    const database = await db();
+    await insertNode(database, "edge");
+    const node = (await listNodes(database))[0];
+    expect(enrolledFeatures(node.features, ["ping", "mtr"])).toEqual(["ping"]);
+    expect(enrolledFeatures([], ["ping"])).toEqual([]);
+    expect(nodeTaskError(node, "ping")).toBeNull();
+    expect(nodeTaskError(node, "mtr")).toBe("feature_disabled");
+    expect(nodeTaskError({ ...node, maintenance: true }, "ping")).toBe("node_maintenance");
+  });
+
   it("sorts by display_order, with null last and slug as tiebreak", async () => {
     const database = await db();
     await insertNode(database, "b", 2);

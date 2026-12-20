@@ -633,6 +633,7 @@ export function buildAdminNodePayload(input: AdminNodeFormInput, dns?: AdminNode
   const payload: Record<string, unknown> = {
     id: input.id.trim(),
     internal_id: input.internal_id?.trim() || undefined,
+    create_only: !input.internal_id?.trim(),
     domain: input.domain.trim(),
     port: input.port,
     domain_v4: input.domain_v4.trim(),

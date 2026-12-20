@@ -10,7 +10,7 @@ import type { SqlDatabase } from "./runtime";
  * - `cert_applied`       a certificate bundle was applied (info: expiry/fingerprint)
  * - `cert_nudge`         the controller asked the node to pull (info: bundle id)
  */
-export type NodeEventType = "up" | "down" | "agent_started" | "cert_applied" | "cert_nudge";
+export type NodeEventType = "up" | "down" | "agent_started" | "cert_applied" | "cert_nudge" | "dns_pending";
 
 export interface NodeEventInput {
   nodeID: string;
@@ -47,7 +47,7 @@ export interface NodeEventRow {
 /** List recent events for a node, newest first. */
 export async function listNodeEvents(db: SqlDatabase, nodeID: string, limit = 50): Promise<NodeEventRow[]> {
   const rows = await db
-    .prepare("SELECT id, node_id, type, info, created_at FROM node_events WHERE node_id = ? ORDER BY created_at DESC LIMIT ?")
+    .prepare("SELECT id, node_id, type, info, created_at FROM node_events WHERE node_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
     .bind(nodeID, limit)
     .all<NodeEventRow>();
   return rows.results ?? [];
@@ -78,7 +78,7 @@ export async function latestAvailabilityByNode(
       .prepare(
         `SELECT node_id, type, info, created_at FROM node_events
          WHERE node_id IN (${placeholders}) AND type IN ('up', 'down')
-         ORDER BY created_at ASC`,
+         ORDER BY created_at ASC, rowid ASC`,
       )
       .bind(...batch)
       .all<{ node_id: string; type: string; info: string | null; created_at: number }>();
@@ -100,7 +100,7 @@ export async function latestAvailabilityByNode(
  * state/reason are derived from the most recent up/down event so no extra
  * column is needed on `nodes`. Updating on a reason change (not just a flip)
  * matters because the reason drifts while a node stays down: an agent that
- * stops polling first looks like "cert_invalid" (fresh last_seen) and later
+ * stops polling first looks like "unreachable" (fresh last_seen) and later
  * "agent_offline" (stale last_seen). Without this the UI would show the stale
  * first reason forever.
  */
@@ -108,7 +108,7 @@ export async function recordAvailability(db: SqlDatabase | undefined, nodeID: st
   if (!db) return false;
   const at = now ?? Math.floor(Date.now() / 1000);
   const last = await db
-    .prepare("SELECT type, info FROM node_events WHERE node_id = ? AND type IN ('up', 'down') ORDER BY created_at DESC LIMIT 1")
+    .prepare("SELECT type, info FROM node_events WHERE node_id = ? AND type IN ('up', 'down') ORDER BY created_at DESC, rowid DESC LIMIT 1")
     .bind(nodeID)
     .first<{ type: string; info: string | null }>();
   const current = last?.type === "up" ? true : last?.type === "down" ? false : null;

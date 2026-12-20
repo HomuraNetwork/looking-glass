@@ -47,6 +47,10 @@ describe("seriesToPointSegments", () => {
 });
 
 describe("measureRtt", () => {
+  it("rejects a readable HTTP error as a latency sample", async () => {
+    expect(await measureRtt("https://node.example/generate_204", async () => new Response(null, { status: 503 }))).toBeNull();
+  });
+
   it("returns null when the probe request fails", async () => {
     const sample = await measureRtt(
       "https://unreachable.example/generate_204",

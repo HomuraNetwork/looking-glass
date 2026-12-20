@@ -349,20 +349,19 @@ func downloadBinary(ctx context.Context, client *http.Client, opts Options, d De
 // previous binary at binaryPath+".bak" for manual recovery.
 func installBinary(downloaded, binaryPath string, applyCaps func(string) error) error {
 	backupPath := binaryPath + ".bak"
-	hadPrevious := false
 	if _, err := os.Stat(binaryPath); err == nil {
-		hadPrevious = true
-		// Replace any stale backup so the rename below cannot fail on an
-		// existing .bak from an earlier run.
-		_ = os.Remove(backupPath)
-		if err := os.Rename(binaryPath, backupPath); err != nil {
+		// Keep the live pathname valid until the atomic replacement. A hard
+		// link preserves the old inode (including its file capabilities).
+		if err := os.Remove(backupPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove old backup: %w", err)
+		}
+		if err := os.Link(binaryPath, backupPath); err != nil {
 			return fmt.Errorf("back up current binary: %w", err)
 		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspect current binary: %w", err)
 	}
 	if err := os.Rename(downloaded, binaryPath); err != nil {
-		if hadPrevious {
-			_ = os.Rename(backupPath, binaryPath)
-		}
 		return fmt.Errorf("install new binary: %w", err)
 	}
 	if applyCaps != nil {

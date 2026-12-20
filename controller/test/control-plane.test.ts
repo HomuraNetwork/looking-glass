@@ -2541,6 +2541,16 @@ describe("minimal control plane", () => {
     expect(body.init.pull_command).toContain("bash -s --");
     expect(body.init.pull_command).toContain(body.init.token);
 
+    const duplicate = await worker.fetch(
+      new Request("http://worker.test/api/admin/nodes", {
+        method: "POST",
+        headers: { "content-type": "application/json", ...adminHeaders },
+        body: JSON.stringify({ create_only: true, id: "edge01", domain: "other.example.net", display_name: "Duplicate" }),
+      }),
+      { ...env, DB: db },
+    );
+    expect(duplicate.status).toBe(409);
+
     const update = await worker.fetch(
       new Request("http://worker.test/api/admin/nodes", {
         method: "POST",
@@ -4435,15 +4445,7 @@ function memoryD1(options: { seedRuntimeSecrets?: boolean; nodePort?: number } =
                 }
               }
               if (sql.includes("DELETE FROM nodes")) {
-                // The delete statement matches on id OR slug (two binds);
-                // remove every matching row so a slug delete also clears it.
-                const deletedID = findNode(values[0]);
-                const deletedSlug = findNode(values[1]);
-                changes = 0;
-                if (deletedID) changes = rows.delete(String(deletedID.id)) ? 1 : 0;
-                if (deletedSlug) {
-                  if (rows.delete(String(deletedSlug.id))) changes = 1;
-                }
+                changes = rows.delete(String(values[0])) ? 1 : 0;
               }
               if (sql.includes("INSERT INTO node_profiles")) {
                 nodeProfiles.set(String(values[0]), {

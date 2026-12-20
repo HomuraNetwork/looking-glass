@@ -151,6 +151,7 @@ describe("agent URL builders", () => {
     };
 
     expect(buildAdminNodePayload(input, { enabled: true, mode: "id" })).toEqual({
+      create_only: true,
       id: "node-a",
       domain: "node-a.example.test",
       port: 8443,

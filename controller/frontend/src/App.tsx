@@ -119,6 +119,8 @@ function PublicApp() {
 
   const selected = useMemo(() => nodes.find((n) => n.id === selectedId), [nodes, selectedId]);
   const { results: nodeRtt } = useNodesRtt(nodes);
+  const enabled = (feature: string) => !selected?.maintenance && (selected?.features?.includes(feature) ?? true);
+  const diagnostics = ["ping", "mtr", "traceroute", "nexttrace"].some(enabled);
 
   const handleToggleTheme = useCallback(() => {
     const next = toggleTheme();
@@ -185,21 +187,25 @@ function PublicApp() {
                 clientInfo={clientInfo}
                 loading={loadingNodes}
               />
-              <DownloadTest className="min-h-0 lg:flex-1" node={selected} challengeSiteKey={challengeSiteKey} />
+              {enabled("download") && <DownloadTest key={selectedId} className="min-h-0 lg:flex-1" node={selected} challengeSiteKey={challengeSiteKey} />}
             </div>
-            <LGTerminal
+            {diagnostics ? <LGTerminal
               className="min-h-[20rem] lg:min-h-0 lg:h-[30rem] [@media_(min-height:846px)]:lg:h-auto"
               node={selected}
               debugEnabled={debugStreams}
               challengeSiteKey={challengeSiteKey}
               onDebug={onDebugLG}
-            />
-            <IperfSession
+            /> : (
+              <p className="p-4 text-sm text-muted-foreground">
+                {selected?.maintenance ? "This node is under maintenance." : "Network diagnostics are disabled on this node."}
+              </p>
+            )}
+            {enabled("iperf3") && <IperfSession key={selectedId}
               className="min-h-[17rem] lg:col-span-2 lg:min-h-0"
               node={selected}
               challengeSiteKey={challengeSiteKey}
               onDebug={onDebugIperf}
-            />
+            />}
           </div>
         </main>
       </div>

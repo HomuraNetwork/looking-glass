@@ -25,6 +25,8 @@ import { json, methodNotAllowed, notFound, RequestError } from "./http";
 import { handleIperfSession, handleIperfSessionClose, handleIperfSessionWebSocket } from "./iperf";
 import { handleJobWebSocketProxy, handleLiveJobWebSocket, liveJobDebugEnabled } from "./job-proxy";
 import { workerDebug, workerError, workerLog, workerWarn } from "./log";
+import { expireOpenIperfSessions } from "./audit";
+import { retryPendingNodeDNS } from "./node-ip";
 import { runRetentionCleanup } from "./retention";
 import { handleNodeControlConfig, handleNodeControlKeyset, handleNodeControlSync } from "./node-control";
 import { getPublicBrandingConfig, getStringProjectSetting, type PublicBrandingConfig } from "./project-settings";
@@ -61,6 +63,11 @@ export interface AppRuntime {
  */
 export async function runScheduledPass(env: Env): Promise<void> {
   try {
+    await expireOpenIperfSessions(env.DB);
+  } catch (error) {
+    workerWarn("iperf.expiry_error", { error: String(error) });
+  }
+  try {
     const deleted = await runRetentionCleanup(env.DB);
     workerLog("retention.complete", { ...deleted });
   } catch (error) {
@@ -80,6 +87,11 @@ export async function runScheduledPass(env: Env): Promise<void> {
   } catch (error) {
     workerWarn("cert.nudge_error", { error: error instanceof Error ? error.message : "nudge_failed" });
   }
+  try {
+    await retryPendingNodeDNS(env);
+  } catch (error) {
+    workerWarn("dns.retry_error", { error: String(error) });
+  }
   await runAvailabilityPass(env);
 }
 
@@ -91,9 +103,11 @@ export async function runScheduledPass(env: Env): Promise<void> {
 async function runAvailabilityPass(env: Env): Promise<void> {
   try {
     if (await availabilityProbeEnabled(env.DB)) {
+      // A direct probe supersedes the heartbeat fallback for this pass.
       await probeNodeAvailability(env);
+    } else {
+      await sweepStaleNodes(env);
     }
-    await sweepStaleNodes(env);
   } catch (error) {
     workerWarn("availability.probe_error", { error: error instanceof Error ? error.message : "probe_failed" });
   }
@@ -406,7 +420,7 @@ export async function handleRequest(request: Request, env: Env, runtime: AppRunt
       return response;
     }
     if (url.pathname === "/api/admin/nodes") {
-      response = await handleAdminNodes(request, env);
+      response = await handleAdminNodes(request, env, runtime);
       workerLog("request.complete", { request_id: requestID, method: request.method, url: request.url, status: response.status, duration_ms: Date.now() - startedAt });
       return response;
     }
@@ -456,7 +470,7 @@ export async function handleRequest(request: Request, env: Env, runtime: AppRunt
       return response;
     }
     if (url.pathname === "/api/admin/certificates") {
-      response = await handleAdminCertificates(request, env);
+      response = await handleAdminCertificates(request, env, runtime);
       workerLog("request.complete", { request_id: requestID, method: request.method, url: request.url, status: response.status, duration_ms: Date.now() - startedAt });
       return response;
     }

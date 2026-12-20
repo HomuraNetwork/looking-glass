@@ -4,6 +4,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,13 +15,41 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"hlg/internal/config"
 	"hlg/internal/runtime"
 )
 
+func signedConfig(t *testing.T, nodeID, domain string, version int64) config.SignedBundle {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	bundle := config.SignedBundle{
+		NodeID:    nodeID,
+		Domain:    domain,
+		Version:   version,
+		IssuedAt:  now.Unix(),
+		ExpiresAt: now.Add(time.Hour).Unix(),
+		ConfigKID: "test",
+		Keyset: []config.Key{{
+			KID: "test", Use: "config_verify", Alg: "Ed25519", PublicKey: base64.RawURLEncoding.EncodeToString(pub),
+		}},
+	}
+	payload, err := config.BundleSigningPayload(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, payload))
+	return bundle
+}
+
 func TestClientEnrollsAndStoresActiveConfig(t *testing.T) {
 	dir := t.TempDir()
+	bundle := signedConfig(t, "testnode01", "testnode01.lgtest-node.example", 1)
 	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/_lg/enroll" {
 			t.Fatalf("path = %s", r.URL.Path)
@@ -38,14 +67,7 @@ func TestClientEnrollsAndStoresActiveConfig(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(Response{
 			Status: "active",
 			NodeID: "testnode01",
-			Config: config.SignedBundle{
-				Version: 1,
-				NodeID:  "testnode01",
-				Domain:  "testnode01.lgtest-node.example",
-				Features: map[string]bool{
-					"download": true,
-				},
-			},
+			Config: bundle,
 		})
 	}))
 	defer controller.Close()
@@ -73,6 +95,7 @@ func TestClientEnrollsAndStoresActiveConfig(t *testing.T) {
 
 func TestClientBootstrapsWithInitTokenAndStoresNodeToken(t *testing.T) {
 	dir := t.TempDir()
+	bundle := signedConfig(t, "edge01", "edge01.example.net", 2)
 	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/_lg/control/config" || r.Method != http.MethodPost {
 			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
@@ -91,11 +114,7 @@ func TestClientBootstrapsWithInitTokenAndStoresNodeToken(t *testing.T) {
 			Status:    "active",
 			NodeID:    "edge01",
 			NodeToken: "lgnode_test",
-			Config: config.SignedBundle{
-				Version: 2,
-				NodeID:  "edge01",
-				Domain:  "edge01.example.net",
-			},
+			Config:    bundle,
 		})
 	}))
 	defer controller.Close()
@@ -127,29 +146,28 @@ func TestClientBootstrapsWithInitTokenAndStoresNodeToken(t *testing.T) {
 	}
 }
 
-func TestClientReportsStoredConfigVersionOnPull(t *testing.T) {
+func TestClientReportsRunningConfigVersionOnPull(t *testing.T) {
 	dir := t.TempDir()
-	// Seed the config the agent is "currently serving" (version 7).
-	seeder := NewClient(config.Config{DataDir: dir})
-	if err := seeder.StoreConfig(config.SignedBundle{Version: 7, NodeID: "edge01", Domain: "edge01.example.net"}); err != nil {
-		t.Fatal(err)
-	}
-
+	active := signedConfig(t, "edge01", "edge01.example.net", 7)
+	staged := signedConfig(t, "edge01", "edge01-new.example.net", 8)
 	var reported string
 	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reported = r.URL.Query().Get("config_version")
-		_ = json.NewEncoder(w).Encode(config.SignedBundle{Version: 8, NodeID: "edge01", Domain: "edge01.example.net"})
+		_ = json.NewEncoder(w).Encode(staged)
 	}))
 	defer controller.Close()
 
 	puller := NewClient(config.Config{
-		Controller: controller.URL,
-		NodeToken:  "lgnode_test",
-		NodeID:     "edge01",
-		DataDir:    dir,
+		Controller:   controller.URL,
+		NodeToken:    "lgnode_test",
+		NodeID:       "edge01",
+		DataDir:      dir,
+		RemoteBundle: &active,
 	})
-	if _, err := puller.PullConfig(t.Context()); err != nil {
-		t.Fatal(err)
+	for range 2 {
+		if _, err := puller.PullConfig(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// The pull reports the version it is currently serving, so the controller
 	// can tell whether this node has picked up the latest config.
@@ -158,8 +176,30 @@ func TestClientReportsStoredConfigVersionOnPull(t *testing.T) {
 	}
 }
 
+func TestInvalidPullKeepsLastGoodConfig(t *testing.T) {
+	dir := t.TempDir()
+	good := signedConfig(t, "edge01", "edge01.example.net", 7)
+	bad := good
+	bad.Version++
+	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(bad)
+	}))
+	defer controller.Close()
+	client := NewClient(config.Config{Controller: controller.URL, NodeToken: "token", NodeID: "edge01", DataDir: dir})
+	if err := client.StoreConfig(good); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.PullConfig(t.Context()); err == nil {
+		t.Fatal("accepted a modified configuration")
+	}
+	if stored, err := LoadStoredConfig(dir); err != nil || stored.Version != good.Version {
+		t.Fatalf("cached revision = %d, err = %v", stored.Version, err)
+	}
+}
+
 func TestClientPullsConfigWithNodeToken(t *testing.T) {
 	dir := t.TempDir()
+	next := signedConfig(t, "edge01", "edge01-new.example.net", 3)
 	controller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/_lg/control/config" || r.Method != http.MethodGet {
 			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
@@ -176,11 +216,7 @@ func TestClientPullsConfigWithNodeToken(t *testing.T) {
 		if got := r.URL.Query().Get("detected_ipv6"); got != "2001:db8::10" {
 			t.Fatalf("detected_ipv6 query = %q", got)
 		}
-		_ = json.NewEncoder(w).Encode(config.SignedBundle{
-			Version: 3,
-			NodeID:  "edge01",
-			Domain:  "edge01-new.example.net",
-		})
+		_ = json.NewEncoder(w).Encode(next)
 	}))
 	defer controller.Close()
 

@@ -42,6 +42,9 @@ ENV LG_BIND=:443 \
 EXPOSE 443
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
-	CMD curl -kf https://localhost:443/info || exit 1
+	CMD bind="${LG_BIND:-:443}"; case "$bind" in \
+      :*|0.0.0.0:*) bind="127.0.0.1:${bind##*:}" ;; \
+      "[::]:"*) bind="[::1]:${bind##*:}" ;; \
+    esac; curl -gkfsS "https://$bind/info" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/hlg-agent", "run", "-i", "-c", "/var/lib/hlg/agent.json"]

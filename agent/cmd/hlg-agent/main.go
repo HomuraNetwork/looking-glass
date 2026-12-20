@@ -2377,8 +2377,27 @@ func runUpdate(identity installIdentity, force, checkOnly bool) error {
 			return runCommand("setcap", "cap_net_raw,cap_net_admin,cap_net_bind_service+eip", path)
 		},
 	}
-	if !checkOnly {
-		opts.Restart = func() error { return restartService(resolvedMode, identity.ServiceName) }
+	if !checkOnly && resolvedMode != "none" {
+		opts.Restart = func() error {
+			if err := restartService(resolvedMode, identity.ServiceName); err != nil {
+				return err
+			}
+			// A Type=simple restart can succeed before the process exits.
+			// Keep the backup through at least one RestartSec interval.
+			for range 5 {
+				time.Sleep(time.Second)
+				var err error
+				if resolvedMode == "systemd" {
+					err = runCommand("systemctl", "is-active", "--quiet", identity.ServiceName+".service")
+				} else {
+					err = runCommand("rc-service", identity.ServiceName, "status")
+				}
+				if err != nil {
+					return fmt.Errorf("agent did not stay active: %w", err)
+				}
+			}
+			return nil
+		}
 	}
 
 	result, err := agentupdate.Run(context.Background(), opts)

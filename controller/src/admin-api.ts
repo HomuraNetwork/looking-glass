@@ -1,3 +1,4 @@
+import type { AppRuntime } from "./app";
 import { Env } from "./config";
 import { requireAdmin } from "./admin-auth";
 import { deleteNode, getAdminNode, listAdminNodes, NodeUpsert, reorderNodes, upsertNode } from "./db";
@@ -42,7 +43,7 @@ function validTCPPort(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 65535;
 }
 
-export async function handleAdminNodes(request: Request, env: Env): Promise<Response> {
+export async function handleAdminNodes(request: Request, env: Env, runtime?: AppRuntime): Promise<Response> {
   const auth = await requireAdmin(request, env);
   if (auth) return auth;
   if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
@@ -68,6 +69,8 @@ export async function handleAdminNodes(request: Request, env: Env): Promise<Resp
   }
   if (body.auto_dns === true && !(await dnsCredentials(env))) return json({ error: "dns_config_required" }, { status: 503 });
   const oldNode = await getAdminNode(env.DB, body.internal_id || nodeSlug);
+  if (body.create_only && oldNode) return json({ error: "node_slug_exists" }, { status: 409 });
+  if (body.internal_id && oldNode?.internal_id !== body.internal_id) return json({ error: "node_not_found" }, { status: 404 });
   if (body.port !== undefined && !validTCPPort(body.port)) return json({ error: "invalid_node_port" }, { status: 400 });
   const settings = body.auto_dns === true ? await getDNSSettings(env.DB) : null;
   if (body.auto_dns === true && !settings) return json({ error: "dns_settings_required" }, { status: 503 });
@@ -84,7 +87,8 @@ export async function handleAdminNodes(request: Request, env: Env): Promise<Resp
       : null;
 
   const node = await upsertNode(env.DB, {
-    internal_id: oldNode?.internal_id ?? body.internal_id,
+    create_only: body.create_only === true,
+    internal_id: oldNode?.internal_id,
     id: nodeSlug,
     domain: generatedDomains?.domain ?? body.domain,
     port: body.port,
@@ -121,7 +125,10 @@ export async function handleAdminNodes(request: Request, env: Env): Promise<Resp
   const install = init ? await getAgentInstallConfig(env.DB) : null;
   // Nudge the node so a config change takes effect promptly; failures are
   // non-fatal (a node without a valid certificate recovers on its own).
-  if (oldNode) void triggerNodeSync(env, saved);
+  if (oldNode) {
+    const task = triggerNodeSync(env, saved);
+    runtime?.waitUntil?.(task);
+  }
   return json({
     node: { ...saved, active_init: await activeNodeInitToken(env.DB, saved.internal_id) ?? undefined },
     ...(init && install ? { init: { ...init, ...install, ...(await buildNodeInitPayload(env, new URL(request.url).origin, init.token)) } } : {}),
@@ -480,7 +487,7 @@ export async function handleAdminRuntimeSecrets(request: Request, env: Env): Pro
   return json(await runtimeSecretStatus(env.DB, body.key));
 }
 
-export async function handleAdminCertificates(request: Request, env: Env): Promise<Response> {
+export async function handleAdminCertificates(request: Request, env: Env, runtime?: AppRuntime): Promise<Response> {
   const auth = await requireAdmin(request, env);
   if (auth) return auth;
   if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
@@ -579,7 +586,10 @@ export async function handleAdminCertificates(request: Request, env: Env): Promi
       const result = await importManagedCertificateBundles(env, body, dnsSettings ? managedCertificateDomains(dnsSettings) : []);
       if (result.status === "imported") await setProjectSetting(env.DB, "ACME_ENABLED", false);
       // Nudge every node so the freshly imported certificate is picked up now.
-      if (result.status === "imported") void nudgeAllNodes(env);
+      if (result.status === "imported") {
+        const task = nudgeAllNodes(env);
+        runtime?.waitUntil?.(task);
+      }
       return json(await withCertificateDebug(env, "import", { ...result, acme_enabled: false }));
     } catch (error) {
       const reason = error instanceof Error ? error.message : "certificate_import_failed";
@@ -596,9 +606,8 @@ export async function handleAdminCertificates(request: Request, env: Env): Promi
 /** Fire-and-forget nudge to every node (used after a certificate import). */
 async function nudgeAllNodes(env: Env): Promise<void> {
   if (!env.DB) return;
-  for (const node of await listAdminNodes(env.DB)) {
-    if (node.enabled && !node.hidden) void triggerNodeSync(env, node);
-  }
+  const nodes = await listAdminNodes(env.DB);
+  await Promise.all(nodes.filter((node) => node.enabled && !node.hidden).map((node) => triggerNodeSync(env, node)));
 }
 
 async function withCertificateDebug<T extends object>(

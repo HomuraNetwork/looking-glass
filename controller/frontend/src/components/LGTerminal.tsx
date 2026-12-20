@@ -36,24 +36,6 @@ export function isJobStopLine(line: string): boolean {
   return /^stopped:/i.test(stripAnsi(line).trim());
 }
 
-export function isJobFinishedOutput(line: string): boolean {
-  const trimmed = stripAnsi(line).trim();
-  if (!trimmed) return false;
-  if (trimmed === "command closed" || trimmed === "--- command closed ---" || trimmed.includes("command closed")) {
-    return true;
-  }
-  if (/^(?:error|job rejected|output truncated|command skipped|stopped):/i.test(trimmed)) {
-    return true;
-  }
-  if (/\b(?:packets transmitted|packet loss|rtt min\/avg\/max|round-trip min\/avg\/max)\b/i.test(trimmed)) {
-    return true;
-  }
-  if (/(?:map trace:|trace complete)/i.test(trimmed)) {
-    return true;
-  }
-  return false;
-}
-
 export function getMtrLossColor(loss: string): string {
   const percent = parseFloat(loss.replace("%", ""));
   if (!Number.isFinite(percent) || percent <= 0) return "text-emerald-400 font-medium";
@@ -307,7 +289,9 @@ function fillMtrGaps(lines: TerminalLine[], hop: number): TerminalLine[] {
 
 export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabled = true, onDebug, challengeSiteKey = "" }: Props) {
   const [target, setTarget] = useState("");
-  const [tool, setTool] = useState("ping");
+  const tools = ["ping", "mtr", "traceroute", "nexttrace"].filter((name) => node?.features?.includes(name) ?? true);
+  const [preferredTool, setTool] = useState("ping");
+  const tool = tools.includes(preferredTool) ? preferredTool : tools[0] ?? "";
   const [ipver, setIpver] = useState("ipv4");
   const count = 10;
   const [remoteDNS, setRemoteDNS] = useState(true);
@@ -351,6 +335,9 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
 
   useEffect(() => {
     sessionRef.current = null;
+    pendingPayloadRef.current = "";
+    setConnected(false);
+    setLines([{ text: "Select a node, choose a tool, and run a signed job." }]);
     setChallengeVisible(false);
     setChallengeToken("");
     setIsRequestingSession(false);
@@ -467,9 +454,9 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
         }
       } else {
         pendingFrames.push(frame);
-        if (isJobFinishedOutput(frame.line)) {
-          queueMicrotask(finishJob);
-        } else if (!flushScheduled) {
+        // Ping sends packet loss and RTT statistics in separate frames.
+        // Only the controller can tell when the final frame has arrived.
+        if (!flushScheduled) {
           flushScheduled = true;
           queueMicrotask(flushFrames);
         }
@@ -530,7 +517,7 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
   }
 
   async function run() {
-    if (!node) return;
+    if (!node || node.maintenance || !tool) return;
     retriedWithoutSessionRef.current = false;
     const trimmedTarget = target.trim();
     if (trimmedTarget !== target) setTarget(trimmedTarget);
@@ -548,7 +535,9 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
     appendDebug(`preparing command: ${tool} ${trimmedTarget} count=${normalizeJobCount(count)} remote_dns=${remoteDNS}`);
     const nextDNSChoiceKey = `${trimmedTarget}|${ipver}`;
     if (!remoteDNS && !isIPAddress(trimmedTarget) && (dnsChoiceKey !== nextDNSChoiceKey || dnsChoices.length === 0 || !selectedAddress)) {
+      const requestID = ++sessionRequestRef.current;
       const dns = await resolveFrontendDNS(target, ipver);
+      if (requestID !== sessionRequestRef.current) return;
       if (dns.lines.length > 0) {
         setLines((current) => dns.lines.reduce((next, line) => applyLiveJobFrame(next, { stream: "stdout", line }), current));
       }
@@ -656,7 +645,7 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
         <span className="inline-flex">
           <Button
             size="sm"
-            disabled={!node || isRequestingSession || isTargetInvalid}
+            disabled={!node || node.maintenance || !tool || isRequestingSession || isTargetInvalid}
             onClick={run}
             className="h-9 w-9 shrink-0 text-xs [@container(min-width:42rem)]:w-auto [@container(min-width:42rem)]:px-2"
             aria-label="Run Looking Glass job"
@@ -732,7 +721,7 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
           </SelectTrigger>
           <SelectContent>
             <SelectGroup>
-              {["ping","mtr","traceroute","nexttrace"].map((v) => (
+              {tools.map((v) => (
                 <SelectItem key={v} value={v} className="font-mono text-xs">{v}</SelectItem>
               ))}
             </SelectGroup>
@@ -743,7 +732,11 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
             id="target"
             aria-label="Target IP or hostname"
             value={target}
-            onChange={(e) => setTarget(e.target.value)}
+            onChange={(e) => {
+              const value = e.target.value;
+              setTarget(value);
+              if (isIPAddress(value.trim())) setIpver(value.includes(":") ? "ipv6" : "ipv4");
+            }}
             onBlur={() => setTarget((prev) => prev.trim())}
             onKeyDown={(e) => e.key === "Enter" && (connected ? stop() : run())}
             className="pl-3 font-mono text-xs"

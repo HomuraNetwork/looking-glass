@@ -1,7 +1,7 @@
 import { Env } from "./config";
 import { validateP256PublicKeyBase64URL } from "./certificate-encryption";
 import { ensureDefaultNodeProfile } from "./db-bootstrap";
-import { getAdminNode } from "./db";
+import { enrolledFeatures, getAdminNode } from "./db";
 import { json, readJSON } from "./http";
 import { syncNodePublicIPs } from "./node-ip";
 import { getRuntimeJWK } from "./runtime-secrets";
@@ -64,7 +64,7 @@ export async function handleEnroll(request: Request, env: Env): Promise<Response
       body.agent_encryption_public_key,
       body.version,
       body.build_id || null,
-      JSON.stringify(body.capabilities),
+      JSON.stringify(enrolledFeatures(node.features, body.capabilities)),
       token.profile_id,
       now,
       internalNodeID,

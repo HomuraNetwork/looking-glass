@@ -4,7 +4,6 @@ import {
   buildLiveJobPayload,
   getMtrLatencyColor,
   getMtrLossColor,
-  isJobFinishedOutput,
   isJobStopLine,
   liveSessionUsable,
   parseLiveJobFrame,
@@ -19,20 +18,13 @@ describe("live job websocket frame parsing", () => {
     });
   });
 
-  it("identifies final command completion lines to reset terminal to idle", () => {
-    expect(isJobFinishedOutput("command closed")).toBe(true);
-    expect(isJobFinishedOutput("5 packets transmitted, 5 received, 0% packet loss")).toBe(true);
-    expect(isJobFinishedOutput("rtt min/avg/max/mdev = 1.1/2.2/3.3/0.4 ms")).toBe(true);
-    expect(isJobFinishedOutput("round-trip min/avg/max/stddev = 1.1/2.2/3.3/0.4 ms")).toBe(true);
-    expect(isJobFinishedOutput("Map trace: https://traceroute.net/12345")).toBe(true);
-    expect(isJobFinishedOutput("error: command_rate_limited")).toBe(true);
-    expect(isJobFinishedOutput("64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=1.23 ms")).toBe(false);
-    expect(isJobFinishedOutput("1  edge01 (192.0.2.1) 1.234 ms")).toBe(false);
+  it("uses a control frame to signal completion", () => {
+    expect(parseLiveJobFrame('{"stream":"control","event":"complete"}')).toMatchObject({ stream: "control", event: "complete" });
+    expect(parseLiveJobFrame("5 packets transmitted, 5 received, 0% packet loss").stream).toBe("stdout");
   });
 
-  it("treats a worker target-guard stop as a finished, error-styled line", () => {
+  it("treats a worker target-guard stop as an error-styled line", () => {
     const stop = "stopped: worker DNS safety check found no usable public address";
-    expect(isJobFinishedOutput(stop)).toBe(true);
     expect(isJobStopLine(stop)).toBe(true);
 
     expect(isJobStopLine("stopped: target is not a valid domain or IP")).toBe(true);

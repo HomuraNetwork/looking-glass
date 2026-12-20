@@ -109,6 +109,20 @@ func TestConfigVerifyKeySelectsConfigUseOnly(t *testing.T) {
 	}
 }
 
+func TestFailedReplacementLeavesLiveBinaryInPlace(t *testing.T) {
+	dir := t.TempDir()
+	current := filepath.Join(dir, "agent")
+	if err := os.WriteFile(current, []byte("original"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := installBinary(filepath.Join(dir, "missing"), current, nil); err == nil {
+		t.Fatal("expected rename to fail")
+	}
+	if body, err := os.ReadFile(current); err != nil || string(body) != "original" {
+		t.Fatalf("live binary = %q, err = %v", body, err)
+	}
+}
+
 func TestInstallBinaryKeepsBackupAndRollsBack(t *testing.T) {
 	dir := t.TempDir()
 	current := filepath.Join(dir, "hlg-agent")
