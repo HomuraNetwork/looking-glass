@@ -30,64 +30,48 @@ export async function syncNodePublicIPs(env: Env, nodeID: string, report: NodeIP
   if (!current) return null;
   const internalNodeID = current.internal_id;
 
-  // Optimistic concurrency: the UPDATE only applies when the stored IPs still
-  // match the state this report was computed from (IS handles NULLs). A
-  // concurrent report that already moved the state re-runs resolveReportedIP
-  // once so both reports converge instead of the last writer blindly clobbering.
   let node = current;
   let changed = false;
+  let credentials: Credentials | null | undefined;
   for (let attempt = 0; attempt < 2; attempt++) {
     const nextIPv4 = resolveReportedIP(node.public_ipv4 ?? "", report.publicIPv4, node.dynamic_ip);
     const nextIPv6 = resolveReportedIP(node.public_ipv6 ?? "", report.publicIPv6, node.dynamic_ip);
     if (nextIPv4 === (node.public_ipv4 ?? "") && nextIPv6 === (node.public_ipv6 ?? "")) break;
-    const result = await env.DB.prepare(
-      `UPDATE nodes
-       SET public_ipv4 = ?,
-           public_ipv6 = ?,
-           config_version = config_version + 1,
-           updated_at = ?
-       WHERE id = ?
-         AND public_ipv4 IS ?
-         AND public_ipv6 IS ?`,
-    )
-      .bind(
-        nextIPv4 || null,
-        nextIPv6 || null,
-        Math.floor(Date.now() / 1000),
-        internalNodeID,
-        node.public_ipv4 ?? null,
-        node.public_ipv6 ?? null,
-      )
-      .run();
-    if ((result.meta?.changes ?? 0) > 0) {
-      changed = true;
-      node = (await getAdminNode(env.DB, internalNodeID)) ?? node;
-      break;
+    if (credentials === undefined) credentials = report.syncDNS === false ? null : await dnsCredentials(env);
+
+    const now = Math.floor(Date.now() / 1000);
+    const guard = "id = ? AND config_version = ? AND public_ipv4 IS ? AND public_ipv6 IS ?";
+    const expected = [internalNodeID, node.config_version, node.public_ipv4 ?? null, node.public_ipv6 ?? null];
+    const update = env.DB.prepare(
+      `UPDATE nodes SET public_ipv4 = ?, public_ipv6 = ?, config_version = config_version + 1, updated_at = ?
+       WHERE ${guard}`,
+    ).bind(nextIPv4 || null, nextIPv6 || null, now, ...expected);
+
+    let enqueue;
+    if (credentials) {
+      // Check the same snapshot for both statements. Enqueue first, before the
+      // UPDATE changes the version, so the transaction commits both or neither.
+      const records = recordsFromSavedNode({ ...node, public_ipv4: nextIPv4, public_ipv6: nextIPv6 });
+      const info = JSON.stringify({ attempt: crypto.randomUUID(), records });
+      enqueue = env.DB.prepare(
+        `INSERT INTO node_events (id, node_id, type, info, created_at)
+         SELECT ?, id, 'dns_pending', ?, ? FROM nodes WHERE ${guard}
+         ON CONFLICT(id) DO UPDATE SET info = excluded.info, created_at = excluded.created_at`,
+      ).bind(`dns_pending:${internalNodeID}`, info, now, ...expected);
     }
+    const result = enqueue ? (await env.DB.batch([enqueue, update]))[1] : await update.run();
+    changed = (result.meta?.changes ?? 0) > 0;
     const reread = await getAdminNode(env.DB, internalNodeID);
-    if (!reread) {
-      node = current;
-      changed = false;
-      break;
-    }
+    if (!reread) return null;
     node = reread;
+    if (changed) break;
+    // A competing edit won. Recompute the report and DNS snapshot once.
   }
 
   let dns: NodeIPSyncResult["dns"];
-  if (report.syncDNS !== false && changed) {
+  if (changed && credentials) {
     try {
-      const credentials = await dnsCredentials(env);
-      if (credentials) {
-        // Publish before contending for the lock. A slow reporter must not
-        // replace a newer intent, even when the address cycles back to A.
-        const info = JSON.stringify({ attempt: crypto.randomUUID(), records: recordsFromSavedNode(node) });
-        await env.DB.prepare(
-          `INSERT INTO node_events (id, node_id, type, info, created_at)
-           SELECT ?, id, 'dns_pending', ?, ? FROM nodes WHERE id = ? AND config_version = ?
-           ON CONFLICT(id) DO UPDATE SET info = excluded.info, created_at = excluded.created_at`,
-        ).bind(`dns_pending:${internalNodeID}`, info, Math.floor(Date.now() / 1000), internalNodeID, node.config_version).run();
-        dns = await flushPendingDNS(env.DB, internalNodeID, credentials);
-      }
+      dns = await flushPendingDNS(env.DB, internalNodeID, credentials);
     } catch (error) {
       workerWarn("dns.sync_failed", { node: internalNodeID, error: error instanceof Error ? error.message : String(error) });
     }
@@ -198,20 +182,6 @@ export async function upsertNodeWithDNS(db: SqlDatabase, input: NodeUpsert, cred
   return result;
 }
 
-export async function syncNodeDNS(env: Env, node: PublicNode, oldNode: PublicNode | null) {
-  if (!env.DB) return null;
-  const db = env.DB;
-  const credentials = await dnsCredentials(env);
-  if (!credentials) return null;
-  const result = await withNodeDNSLock(db, node.internal_id, async (deadline) => {
-    const current = await getAdminNode(db, node.internal_id);
-    if (!current) return null;
-    return writeNodeDNS(credentials, recordsFromSavedNode(current), oldNode, deadline);
-  });
-  if (result === undefined) throw new RequestError(409, "node_dns_busy");
-  return result;
-}
-
 async function writeNodeDNS(credentials: Credentials, desired: ReturnType<typeof recordsFromSavedNode>, oldNode: PublicNode | null, deadline: number) {
   const records: Array<{ type: "A" | "AAAA"; name: string; content: string; action: string }> = [];
   for (const record of desired) {
@@ -245,7 +215,7 @@ function dnsRecordKey(record: Pick<DNSRecord, "type" | "name">): string {
   return `${record.type}:${record.name}`;
 }
 
-async function dnsCredentials(env: Env): Promise<{ token: string; zoneID: string } | null> {
+export async function dnsCredentials(env: Env): Promise<{ token: string; zoneID: string } | null> {
   const token = await getRuntimeSecret(env.DB, "CLOUDFLARE_DNSUPDATE_API_KEY");
   const zoneID = await getStringProjectSetting(env.DB, "CLOUDFLARE_ZONE_ID");
   if (!token || !zoneID) return null;

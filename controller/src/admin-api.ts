@@ -10,7 +10,7 @@ import { json, methodNotAllowed, readJSON, RequestError } from "./http";
 import { activeNodeInitToken, issueNodeInitToken } from "./node-tokens";
 import { getAgentInstallConfig, agentReleaseInfo, buildNodeInitPayload } from "./agent-download";
 import { fetchNode, nodeOrigin } from "./node-transport";
-import { syncManualNodeDNS, upsertNodeWithDNS } from "./node-ip";
+import { dnsCredentials, syncManualNodeDNS, upsertNodeWithDNS } from "./node-ip";
 import { latestAvailabilityByNode, listNodeEvents } from "./node-events";
 import { reportNodeAvailable, reportNodeUnavailable } from "./availability";
 import { triggerNodeSync } from "./node-trigger";
@@ -25,7 +25,6 @@ import {
 } from "./project-settings";
 import {
   generateRuntimeSecretValue,
-  getRuntimeSecret,
   isRuntimeSecretKey,
   listRuntimeSecretStatus,
   runtimeSecretStatus,
@@ -378,13 +377,6 @@ export async function handleAdminNodeDNS(request: Request, env: Env): Promise<Re
   const records = await syncManualNodeDNS(db, node?.internal_id ?? `draft:${nodeID}`, credentials, desired);
   if (!records) return json({ error: "node_dns_busy" }, { status: 409 });
   return json({ domains: nodeDomainsFromBases(input), records });
-}
-
-async function dnsCredentials(env: Env): Promise<{ token: string; zoneID: string } | null> {
-  const token = await getRuntimeSecret(env.DB, "CLOUDFLARE_DNSUPDATE_API_KEY");
-  const zoneID = await getStringProjectSetting(env.DB, "CLOUDFLARE_ZONE_ID");
-  if (!token || !zoneID) return null;
-  return { token, zoneID };
 }
 
 interface NodeCheckResult {

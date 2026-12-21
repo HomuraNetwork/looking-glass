@@ -3259,7 +3259,7 @@ describe("minimal control plane", () => {
     vi.unstubAllGlobals();
   });
 
-  it("rejects a busy auto-DNS edit before saving and accepts it once the lock is released", async () => {
+  it.each(["nodes", "init/node"])("rejects busy auto-DNS saves on %s before editing and accepts a retry", async (route) => {
     const db = memoryD1();
     const { headers } = await setupAdmin(db);
     await seedControlPlaneSecrets(db, { dns: true });
@@ -3267,13 +3267,13 @@ describe("minimal control plane", () => {
     await insertProjectSetting(db, "dns", { base: "new.example.net", v4_base: "", v6_base: "", single_base: true });
     const before = await getAdminNode(db, "testnode01");
     expect(before).not.toBeNull();
-    const save = () => worker.fetch(new Request("http://worker.test/api/admin/nodes", {
+    const input = route === "init/node"
+      ? { node_id: "testnode01" }
+      : { id: "testnode01", domain: "ignored.example.net", auto_dns: true };
+    const save = () => worker.fetch(new Request(`http://worker.test/api/admin/${route}`, {
       method: "POST",
       headers: { ...headers, "content-type": "application/json" },
-      body: JSON.stringify({
-        id: "testnode01", display_name: "Edited", domain: "ignored.example.net",
-        public_ipv4: "203.0.113.42", auto_dns: true,
-      }),
+      body: JSON.stringify({ ...input, display_name: "Edited", public_ipv4: "203.0.113.42" }),
     }), { ...env, DB: db });
     const lock = "node-dns:testnode01";
     const fence = await acquireTaskLock(db, lock, 180);
@@ -4424,8 +4424,8 @@ function memoryD1(options: { seedRuntimeSecrets?: boolean; nodePort?: number } =
                     row.domain_v6 = values[4];
                     row.display_name = values[5];
                     row.display_label = values[6];
-                    row.public_ipv4 = values[7];
-                    row.public_ipv6 = values[8];
+                    row.public_ipv4 = values[7] ?? row.public_ipv4;
+                    row.public_ipv6 = values[8] ?? row.public_ipv6;
                     row.description = values[9];
                     row.buy_url = values[10];
                     row.buy_label = values[11];
@@ -4442,10 +4442,8 @@ function memoryD1(options: { seedRuntimeSecrets?: boolean; nodePort?: number } =
                     changes = 1;
                   }
                 } else if (sql.includes("public_ipv4 IS ?")) {
-                  // Conditional node-ip update: only apply when the stored IPs
-                  // still match the previously-read state (values[4]/[5]).
-                  const row = findNode(values[3]);
-                  if (row && row.public_ipv4 === values[4] && row.public_ipv6 === values[5]) {
+                  const row = rows.get(String(values[3]));
+                  if (row && row.config_version === values[4] && row.public_ipv4 === values[5] && row.public_ipv6 === values[6]) {
                     row.public_ipv4 = values[0];
                     row.public_ipv6 = values[1];
                     row.config_version = Number(row.config_version ?? 1) + 1;
@@ -4640,7 +4638,8 @@ function memoryD1(options: { seedRuntimeSecrets?: boolean; nodePort?: number } =
                 changes = 1;
               }
               if (sql.includes("INSERT INTO node_events") && sql.includes("dns_pending")) {
-                if (rows.get(String(values[3]))?.config_version === values[4]) {
+                const row = rows.get(String(values[3]));
+                if (row && row.config_version === values[4] && row.public_ipv4 === values[5] && row.public_ipv6 === values[6]) {
                   pendingDNS.set(String(values[0]), String(values[1]));
                   changes = 1;
                 }
