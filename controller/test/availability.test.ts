@@ -123,12 +123,12 @@ function envWith(db: D1Database): Env {
 const NOW = 1_800_000_000;
 
 describe("availability probe", () => {
-  it("marks reachable nodes up and unreachable-fresh nodes down as cert_invalid", async () => {
+  it("marks reachable nodes up and unreachable-fresh nodes down as unreachable", async () => {
     const { db, events } = availabilityD1([
       { id: "n1", domain: "n1.test", enabled: 1, hidden: 0, last_seen_at: NOW - 60 },
       { id: "n2", domain: "n2.test", enabled: 1, hidden: 0, last_seen_at: NOW - 5 },
     ]);
-    // n1 reachable, n2 unreachable (but seen recently -> cert_invalid).
+    // n1 reachable, n2 unreachable (but seen recently -> unreachable).
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
@@ -142,7 +142,7 @@ describe("availability probe", () => {
       expect(result.checked).toBe(2);
       expect(events.find((e) => e.node_id === "n1")?.type).toBe("up");
       const down = events.find((e) => e.node_id === "n2" && e.type === "down");
-      expect(down?.info).toBe("cert_invalid");
+      expect(down?.info).toBe("unreachable");
     } finally {
       vi.unstubAllGlobals();
     }

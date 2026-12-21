@@ -60,6 +60,7 @@ export function buildRttTargets(nodes: PublicNode[], _selectedID?: string): RttT
     { key: "google", label: "Google 204", color: "#4ade80", url: "https://www.google.com/generate_204" },
   ];
   nodes.forEach((node, index) => {
+    if (node.maintenance || (node.features && !node.features.includes("generate204"))) return;
     const nodeLabel = node.display_name || node.id;
     if (node.has_ipv4 !== false && node.domain_v4) {
       targets.push({
@@ -422,8 +423,8 @@ export const NodeInfoPanel = memo(function NodeInfoPanel({ className, selected, 
               <div className="flex min-w-0 max-w-[45%] flex-col justify-center">
                 <div className="flex items-center gap-1.5">
                   <span
-                    className={cn("size-1.5 shrink-0 rounded-full", selected.maintenance ? "bg-warning" : "bg-success")}
-                    title={selected.maintenance ? "Maintenance" : "Online"}
+                    className={cn("size-1.5 shrink-0 rounded-full", selected.maintenance ? "bg-warning" : "bg-muted-foreground")}
+                    title={selected.maintenance ? "Maintenance" : undefined}
                   />
                   <span className="truncate text-sm font-semibold tracking-tight text-foreground" title={selected.display_name || selected.id}>
                     {selected.display_name || selected.id}

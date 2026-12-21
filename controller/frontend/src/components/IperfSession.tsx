@@ -195,13 +195,16 @@ export const IperfSession = memo(function IperfSession({ className, node, challe
   const socketRef = useRef<WebSocket | null>(null);
   const terminalRef = useRef<HTMLPreElement | null>(null);
   const endedRef = useRef(false);
+  const openGeneration = useRef(0);
   const submittedChallengeRef = useRef("");
   const copiedTimerRef = useRef<number | null>(null);
   const appendedCloseReasonRef = useRef("");
 
   useEffect(() => {
     return () => {
+      openGeneration.current++;
       socketRef.current?.close();
+      socketRef.current = null;
       if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
     };
   }, []);
@@ -269,10 +272,15 @@ export const IperfSession = memo(function IperfSession({ className, node, challe
 
   async function open() {
     if (!node || !challengeToken) return;
+    const generation = ++openGeneration.current;
     setIsOpening(true);
     setCommand("opening session");
     try {
       const session = await requestIperfSession({ node: node.id, mode, reverse, duration, parallel, turnstileToken: challengeToken });
+      if (generation !== openGeneration.current) {
+        void closeIperfSession(node.id, session.session_id).catch(() => {});
+        return;
+      }
       const host = preferredIperfClientHost(node, session.host, effectiveIperfHostFamily(hostChoice));
       const nextCommand = buildIperfClientCommand(host, session.port, { mode, reverse, duration, parallel });
       setSessionHost(host);

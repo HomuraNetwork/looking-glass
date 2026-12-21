@@ -2,7 +2,7 @@ import { signedAgentRequest } from "./admin";
 import { closeIperfSessionAudit, expireOpenIperfSessions, recordOperation } from "./audit";
 import { challengeError, challengeStatusCode, createChallengeVerifier } from "./challenge";
 import { Env } from "./config";
-import { getNode } from "./db";
+import { getNode, nodeTaskError } from "./db";
 import { clientIP, dbBindingMissing, json, readJSON } from "./http";
 import { fetchNode, nodeOrigin, nodeURL } from "./node-transport";
 import { consumeRateLimit } from "./rate-limit";
@@ -30,6 +30,8 @@ export async function handleIperfSession(request: Request, env: Env): Promise<Re
   const reverse = body.reverse === true || body.direction === "reverse" || body.direction === "r" || body.mode === "r";
   const node = await getNode(env.DB, body.node);
   if (!node) return json({ error: "node_not_found" }, { status: 404 });
+  const denied = nodeTaskError(node, "iperf3");
+  if (denied) return json({ error: denied }, { status: 403 });
   const internalNodeID = node.internal_id;
   const duration = clampNumber(body.duration, 1, 40);
   const parallel = clampNumber(body.parallel, 1, 10);

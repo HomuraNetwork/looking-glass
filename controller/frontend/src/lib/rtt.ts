@@ -31,6 +31,7 @@ export interface NodeRttStats {
 export type NodeRttMap = Record<string, { v4: NodeProbeState; v6: NodeProbeState }>;
 
 export function nodeProbeURL(node: PublicNode, family: "ipv4" | "ipv6"): string | null {
+  if (node.maintenance || (node.features && !node.features.includes("generate204"))) return null;
   if (family === "ipv6") {
     if (node.has_ipv6 === false || !node.domain_v6) return null;
     return `https://${node.domain_v6}/generate_204`;
@@ -99,7 +100,7 @@ export async function runWithConcurrency<T>(
 export function useNodesRtt(nodes: PublicNode[]): { results: NodeRttMap; running: boolean } {
   const [results, setResults] = useState<NodeRttMap>({});
   const [running, setRunning] = useState(false);
-  const key = nodes.map((node) => `${node.id}:${node.domain_v4 ?? ""}:${node.domain_v6 ?? ""}`).join("|");
+  const key = nodes.map((node) => `${node.id}:${nodeProbeURL(node, "ipv4")}:${nodeProbeURL(node, "ipv6")}`).join("|");
 
   useEffect(() => {
     if (nodes.length === 0) {
@@ -224,11 +225,12 @@ export async function measureRtt(
   const abort = () => controller.abort();
   signal?.addEventListener("abort", abort, { once: true });
   try {
-    await fetchImpl(url, {
+    const response = await fetchImpl(url, {
       cache: "no-store",
       mode: "no-cors",
       signal: controller.signal,
     });
+    if (response.type !== "opaque" && response.ok === false) return null;
     return Math.max(0, Math.round(now() - started));
   } catch {
     return null;

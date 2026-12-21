@@ -25,7 +25,7 @@ import {
 } from "@/components/ui/tabs";
 import type {
   AdminNode, AdminNodeFormInput, AdminNodeCheck, AdminNodeFeature,
-  AdminNodeInit, AdminDNSRecord,
+  AdminNodeInit, AdminDNSRequest, AdminDNSReview, AdminDNSResult,
 } from "@/lib/api";
 import {
   adminNodeFeatures, isAdminNodeFeature, upsertAdminNode,
@@ -53,6 +53,21 @@ export interface DNSConfig {
   autoDNS: boolean;
 }
 
+function dnsFailureMessage(reason: string) {
+  const messages: Record<string, string> = {
+    ambiguous_dns_record: "No unique matching record. Check all addresses for this name.",
+    another_node: "Managed by another node. Kept unchanged.",
+    record_changed: "The record changed after review. Check the current value.",
+    old_record_kept: "Previous record kept because the new address could not be synced.",
+    unverified_old_record: "Ownership or previous address could not be verified. Kept unchanged.",
+    name_in_use: "Still used by a node. Kept unchanged.",
+    node_changed: "The node changed during review. Check its latest addresses.",
+    node_dns_busy: "Another DNS operation is running. Check the records when it finishes.",
+    dns_config_required: "Configure the Cloudflare zone and API token before syncing.",
+  };
+  return messages[reason] ?? reason;
+}
+
 function emptyForm(): AdminNodeFormInput {
   return {
     internal_id: undefined, id: "", domain: "", port: 443, domain_v4: "", domain_v6: "", display_name: "", display_label: "",
@@ -76,7 +91,12 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
   const [form, setForm] = useState<AdminNodeFormInput>(emptyForm);
   const [checks, setChecks] = useState<Record<string, AdminNodeCheck>>({});
   const [nodeInit, setNodeInit] = useState<AdminNodeInit | null>(null);
-  const [dnsRecords, setDnsRecords] = useState<AdminDNSRecord[]>([]);
+  const [dnsBusy, setDNSBusy] = useState(false);
+  const [reviewOnDelete, setReviewOnDelete] = useState(false);
+  const [dnsDialog, setDNSDialog] = useState<{
+    input: AdminDNSRequest; context: string; review: AdminDNSReview[];
+    failures: AdminDNSResult["failures"]; error?: string;
+  } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AdminNode | null>(null);
   const [reinitTarget, setReinitTarget] = useState<AdminNode | null>(null);
   const [search, setSearch] = useState("");
@@ -106,7 +126,6 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
           runUser: node.active_init.runUser,
         }
       : null);
-    setDnsRecords([]);
     setSelectedNode(node.id);
     setSheetOpen(true);
     setEditTab(tab);
@@ -158,7 +177,9 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
       setSheetOpen(true);
       setEditTab(result.init ? "deploy" : "basic");
       onRefresh();
-      onSaved(`saved ${result.node.id}${dns.enabled ? " and synced DNS" : ""}`);
+      const message = `Saved ${result.node.id}`;
+      onSaved(message);
+      if (result.dns_plan) void processDNS({ plan: result.dns_plan }, message);
     } catch (e) { onError(e instanceof Error ? e.message : "save failed"); }
     finally { setBusy(""); }
   }
@@ -190,10 +211,12 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
   async function handleDelete(node: AdminNode) {
     setBusy(`delete:${node.id}`);
     try {
-      await deleteAdminNode(node.id);
+      const result = await deleteAdminNode(node.internal_id ?? node.id, reviewOnDelete);
       setDeleteTarget(null);
       onRefresh();
-      onSaved(`deleted ${node.id}`);
+      const message = `Deleted ${node.id}`;
+      onSaved(message);
+      if (result.dns_plan) void processDNS({ plan: result.dns_plan }, message);
     } catch (e) { onError(e instanceof Error ? e.message : "delete failed"); }
     finally { setBusy(""); }
   }
@@ -222,24 +245,38 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
     finally { setBusy(""); }
   }
 
-  async function createDNS() {
-    setBusy("dns");
+  async function processDNS(input: AdminDNSRequest, context: string, approved?: AdminDNSReview[]) {
+    setDNSDialog(null);
+    setDNSBusy(true);
     try {
-      const result = await upsertAdminNodeDNS({
-        node_id: form.id,
-        prefix: dnsConfig.mode === "prefix" ? dnsConfig.prefix : undefined,
-        domain: dnsConfig.mode === "full" ? form.domain : undefined,
-        domain_v4: dnsConfig.mode === "full" ? form.domain_v4 : undefined,
-        domain_v6: dnsConfig.mode === "full" ? form.domain_v6 : undefined,
-        ipv4: form.public_ipv4,
-        ipv6: form.public_ipv6,
-      });
-      setForm((f) => ({ ...f, ...result.domains }));
-      setDnsRecords(result.records);
-      onSaved(`DNS: ${result.records.length} record(s) updated`);
-    } catch (e) { onError(e instanceof Error ? e.message : "DNS failed"); }
-    finally { setBusy(""); }
+      const { review, failures, records, deleted } = await upsertAdminNodeDNS(input, approved);
+      if (review.length || failures.length) {
+        setDNSDialog({ input, context, review, failures });
+      } else if (records.length || deleted.length) {
+        onSaved(`${context} · DNS: ${records.length} synced, ${deleted.length} removed`);
+      }
+    } catch (e) {
+      const error = e instanceof Error ? e.message : "DNS request failed";
+      setDNSDialog({ input, context, error, review: [], failures: [] });
+    } finally {
+      setDNSBusy(false);
+    }
   }
+
+  function createDNS() {
+    void processDNS({
+      node_id: form.id,
+      prefix: dnsConfig.mode === "prefix" ? dnsConfig.prefix : undefined,
+      domain: dnsConfig.mode === "full" ? form.domain : undefined,
+      domain_v4: dnsConfig.mode === "full" ? form.domain_v4 : undefined,
+      domain_v6: dnsConfig.mode === "full" ? form.domain_v6 : undefined,
+      ipv4: form.public_ipv4,
+      ipv6: form.public_ipv6,
+    }, `DNS for ${form.id}`);
+  }
+
+  const removing = dnsDialog?.review[0]?.action === "delete";
+  const dnsProblem = dnsDialog && (dnsDialog.error || dnsDialog.failures.length > 0);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -270,7 +307,7 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
             <p className="text-xs text-muted-foreground">Manage probes, deploy agents and monitor health</p>
           </div>
           <Button size="sm" className="h-8 gap-1.5 text-xs"
-            onClick={() => { setForm(emptyForm()); setNodeInit(null); setDnsRecords([]); setSelectedNode(null); setSheetOpen(true); setEditTab("basic"); }}>
+            onClick={() => { setForm(emptyForm()); setNodeInit(null); setSelectedNode(null); setSheetOpen(true); setEditTab("basic"); }}>
             <Plus className="size-3.5" /> Add Node
           </Button>
         </div>
@@ -330,7 +367,7 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
                   onCheck={() => handleCheck(node)}
                   onToggle={() => handleToggleEnabled(node)}
                   onReInit={() => setReinitTarget(node)}
-                  onDelete={() => setDeleteTarget(node)}
+                  onDelete={() => { setReviewOnDelete(false); setDeleteTarget(node); }}
                   onMove={(direction) => handleMove(node, direction)}
                   onSaved={onSaved}
                   onError={onError}
@@ -424,7 +461,7 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
                             </button>
                             <button
                               className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs text-destructive hover:bg-destructive/10 disabled:opacity-50"
-                              onClick={() => setDeleteTarget(node)} disabled={busy === `delete:${node.id}`}
+                              onClick={() => { setReviewOnDelete(false); setDeleteTarget(node); }} disabled={busy === `delete:${node.id}`}
                             >
                               <Trash2 className="size-3.5" /> Delete
                             </button>
@@ -442,7 +479,7 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
       </section>
 
       <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
-        <SheetContent className="w-full sm:max-w-lg overflow-y-auto" aria-busy={busy === "save" || busy === "dns"}>
+        <SheetContent className="w-full sm:max-w-lg overflow-y-auto" aria-busy={busy === "save" || dnsBusy}>
           <SheetHeader className="space-y-1 pb-4">
             <SheetTitle className="flex items-center gap-2">
               {form.id ? (
@@ -540,21 +577,11 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
                   onChange={(v) => onDNSConfig({ ...dnsConfig, autoDNS: v })} />
               )}
 
-              {dnsRecords.length > 0 && (
-                <div className="rounded-lg border bg-muted/30 p-3 space-y-1.5">
-                  <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Cloudflare DNS</p>
-                  {dnsRecords.map((r) => (
-                    <div key={`${r.type}:${r.name}`} className="flex items-baseline gap-2 font-mono text-xs">
-                      <Badge variant="outline" className="text-xs">{r.type}</Badge>
-                      <span className="truncate">{r.name}</span>
-                      <span className="text-muted-foreground">{r.action}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-
+              <p className="text-xs text-muted-foreground">
+                Existing records need confirmation before this node can manage them, including records from older HLG versions.
+              </p>
               <Button size="sm" variant="outline" className="w-full text-xs"
-                onClick={createDNS} disabled={busy === "dns"}>
+                onClick={createDNS} disabled={dnsBusy || busy === "save"}>
                 Create DNS
               </Button>
             </TabsContent>
@@ -608,9 +635,10 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
             </TabsContent>
           </Tabs>
 
+          {dnsBusy && <p role="status" className="text-xs text-muted-foreground">Checking Cloudflare DNS…</p>}
           <SheetFooter className="pt-4 border-t mt-4">
             <Button variant="outline" onClick={() => setSheetOpen(false)}>Cancel</Button>
-            <Button onClick={saveNode} disabled={busy === "save"}>
+            <Button onClick={saveNode} disabled={busy === "save" || dnsBusy}>
               {form.id ? "Save Changes" : "Create Node"}
             </Button>
           </SheetFooter>
@@ -627,13 +655,45 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
               Are you sure you want to delete <strong>{deleteTarget?.id}</strong>? This action cannot be undone.
             </DialogDescription>
           </DialogHeader>
+          <Toggle label="Review DNS records for removal after deletion" checked={reviewOnDelete} onChange={setReviewOnDelete} />
           <DialogFooter>
             <Button variant="outline" onClick={() => setDeleteTarget(null)}>Cancel</Button>
-            <Button variant="destructive" onClick={() => deleteTarget && handleDelete(deleteTarget)} disabled={busy.startsWith("delete:")}>
+            <Button variant="destructive" onClick={() => deleteTarget && handleDelete(deleteTarget)} disabled={dnsBusy || busy.startsWith("delete:")}>
               <Trash2 className="size-3 mr-1" /> Delete
             </Button>
           </DialogFooter>
         </DialogContent>
+      </Dialog>
+      <Dialog open={!!dnsDialog} onOpenChange={(open) => { if (!open) setDNSDialog(null); }}>
+        {dnsDialog && <DialogContent className="max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{dnsProblem ? "DNS needs manual attention" : removing ? "Remove old DNS records?" : "Replace existing DNS records?"}</DialogTitle>
+            <DialogDescription>
+              {dnsDialog.context}. {dnsProblem
+                ? "Check the records in Cloudflare and update them manually."
+                : removing ? "These records are no longer needed by this node. Keep them if another service uses them."
+                : "These names already exist in Cloudflare. Confirm to let HLG manage the listed records and update their addresses when this node’s IP changes."}
+            </DialogDescription>
+          </DialogHeader>
+          {dnsDialog.error && <p role="alert" className="break-all text-sm text-destructive">{dnsFailureMessage(dnsDialog.error)}</p>}
+          <ul className="divide-y text-sm">
+            {[...dnsDialog.failures, ...dnsDialog.review].map((r) => (
+              <li key={`${r.type}:${r.name}`} className="space-y-1 py-2 break-all">
+                <Badge variant="outline">{r.type}</Badge> <span className="font-mono">{r.name}</span>
+                <div className="font-mono text-xs">
+                  {"current" in r && r.action === "replace" ? `${r.current} → ${r.content}` : r.content}
+                </div>
+                {"reason" in r && <div className="text-xs text-destructive">{dnsFailureMessage(r.reason)}</div>}
+              </li>
+            ))}
+          </ul>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDNSDialog(null)}>{dnsProblem ? "Close" : "Keep existing records"}</Button>
+            {!dnsProblem && <Button variant="destructive" onClick={() => void processDNS(dnsDialog.input, dnsDialog.context, dnsDialog.review)}>
+              {removing ? "Delete listed records" : "Replace listed records"}
+            </Button>}
+          </DialogFooter>
+        </DialogContent>}
       </Dialog>
       <ConfirmDialog
         open={!!reinitTarget}
@@ -740,6 +800,8 @@ function offlineLabel(reason: string): string {
   switch (reason) {
     case "cert_invalid":
       return "no valid cert";
+    case "unreachable":
+      return "unreachable";
     case "agent_offline":
       return "offline";
     default:
@@ -811,6 +873,7 @@ function nodeToForm(node: AdminNode): AdminNodeFormInput {
     display_label: node.display_label ?? "",
     public_ipv4: node.public_ipv4 ?? "",
     public_ipv6: node.public_ipv6 ?? "",
+    initialIPs: { ipv4: node.public_ipv4 ?? "", ipv6: node.public_ipv6 ?? "" },
     description: node.description ?? "",
     buy_url: node.buy_url ?? "",
     buy_label: node.buy_label ?? "",

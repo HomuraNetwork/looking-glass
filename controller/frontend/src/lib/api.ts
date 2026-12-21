@@ -119,6 +119,7 @@ export interface AdminNode extends PublicNode {
 
 export interface AdminNodeFormInput {
   internal_id?: string;
+  initialIPs?: { ipv4: string; ipv6: string };
   id: string;
   domain: string;
   port: number;
@@ -138,6 +139,29 @@ export interface AdminNodeFormInput {
   hidden: boolean;
   maintenance: boolean;
   features: AdminNodeFeature[];
+}
+
+type DNSAddress = Pick<AdminDNSRecord, "type" | "name" | "content">;
+export interface AdminDNSPlan {
+  internal_id: string;
+  version: number | null;
+  create: boolean;
+  stale: DNSAddress[];
+}
+
+export interface AdminDNSReview extends DNSAddress {
+  action: "replace" | "delete";
+  record_id: string;
+  current: string;
+  comment: string;
+  zone: string;
+}
+
+export interface AdminDNSResult {
+  records: AdminDNSRecord[];
+  deleted: DNSAddress[];
+  review: AdminDNSReview[];
+  failures: (DNSAddress & { reason: string })[];
 }
 
 export interface AdminDNSInput {
@@ -262,6 +286,7 @@ export class AdminCertificateActionError extends Error {
 }
 
 export interface AdminNodeSaveResult {
+  dns_plan?: AdminDNSPlan;
   node: AdminNode;
   init?: AdminNodeInit;
 }
@@ -457,7 +482,7 @@ export async function upsertAdminNode(input: AdminNodeFormInput, dns?: AdminNode
     method: "POST",
     credentials: "same-origin",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(buildAdminNodePayload(input, dns)),
+    body: JSON.stringify({ ...buildAdminNodePayload(input, dns), defer_dns: dns?.enabled }),
   });
   if (!response.ok) throw adminApiError(await responseError(response, "Unable to save node"));
   return (await response.json()) as AdminNodeSaveResult;
@@ -480,12 +505,12 @@ export async function checkAdminNode(id: string): Promise<AdminNodeCheck> {
   return adminPostJSON<AdminNodeCheck>("/api/admin/nodes/check", { id });
 }
 
-export async function deleteAdminNode(id: string): Promise<{ deleted: boolean; id: string }> {
+export async function deleteAdminNode(id: string, reviewDNS = false): Promise<{ deleted: boolean; id: string; dns_plan?: AdminDNSPlan }> {
   const response = await fetchWithTimeout("/api/admin/nodes", {
     method: "DELETE",
     credentials: "same-origin",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ id }),
+    body: JSON.stringify({ internal_id: id, review_dns: reviewDNS }),
   });
   if (!response.ok) throw adminApiError(await responseError(response, "Unable to delete node"));
   return (await response.json()) as { deleted: boolean; id: string };
@@ -594,8 +619,10 @@ export async function resetAdminProjectSetting(key: string, confirm: string): Pr
   return adminPostJSON("/api/admin/project-settings", { key, reset: true, confirm });
 }
 
-export async function upsertAdminNodeDNS(input: AdminDNSInput): Promise<{ records: AdminDNSRecord[]; domains: { domain: string; domain_v4: string; domain_v6: string } }> {
-  return adminPostJSON("/api/admin/nodes/dns", input);
+export type AdminDNSRequest = AdminDNSInput | { plan: AdminDNSPlan };
+
+export async function upsertAdminNodeDNS(input: AdminDNSRequest, approved?: AdminDNSReview[]): Promise<AdminDNSResult> {
+  return adminPostJSON("/api/admin/nodes/dns", { ...input, approved });
 }
 
 export async function requestDownloadToken(node: string, turnstileToken: string, size?: string): Promise<TokenResponse> {
@@ -630,17 +657,23 @@ export function buildDownloadTokenPayload(node: string, turnstileToken: string, 
 }
 
 export function buildAdminNodePayload(input: AdminNodeFormInput, dns?: AdminNodeDNSOptions) {
+  // An agent may report new addresses while the editor is open. Only send
+  // fields the operator changed, including an explicit clear.
+  const initial = input.internal_id ? input.initialIPs : undefined;
+  const ipv4 = input.public_ipv4.trim();
+  const ipv6 = input.public_ipv6.trim();
   const payload: Record<string, unknown> = {
     id: input.id.trim(),
     internal_id: input.internal_id?.trim() || undefined,
+    create_only: !input.internal_id?.trim(),
     domain: input.domain.trim(),
     port: input.port,
     domain_v4: input.domain_v4.trim(),
     domain_v6: input.domain_v6.trim(),
     display_name: input.display_name.trim(),
     display_label: input.display_label.trim(),
-    public_ipv4: input.public_ipv4.trim(),
-    public_ipv6: input.public_ipv6.trim(),
+    ...(ipv4 !== initial?.ipv4 ? { public_ipv4: ipv4 } : {}),
+    ...(ipv6 !== initial?.ipv6 ? { public_ipv6: ipv6 } : {}),
     description: input.description.trim(),
     buy_url: input.buy_url.trim(),
     buy_label: input.buy_label.trim(),

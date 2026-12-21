@@ -1,6 +1,6 @@
 import { recordOperation } from "./audit";
 import { lookupAsns, canonicalIPKey } from "./asn";
-import { getNode } from "./db";
+import { getNode, getNodeByInternalID, nodeTaskError } from "./db";
 import { clientIP, json } from "./http";
 import { inspectJobTarget, isIPAddress } from "./ip-guard";
 import { reportNodeUnavailable } from "./availability";
@@ -351,11 +351,13 @@ export async function handleJobWebSocketProxy(request: Request, env: Env, socket
 
   const node = await getNode(env.DB, nodeID);
   if (!node) return json({ error: "node_not_found" }, { status: 404 });
+  const denied = nodeTaskError(node);
+  if (denied) return json({ error: denied }, { status: 403 });
   const internalNodeID = node.internal_id;
 
   let agentToken: string;
   try {
-    agentToken = await agentTokenForJobProxy(token, env, internalNodeID, clientIP(request));
+    agentToken = await agentTokenForJobProxy(token, env, internalNodeID, clientIP(request), node.features);
   } catch {
     return json({ error: "invalid_token" }, { status: 401 });
   }
@@ -425,6 +427,7 @@ export async function authorizeLiveJobSocket(request: Request, env: Env): Promis
   if (!token) return { response: json({ error: "live_session_required" }, { status: 401 }) };
   const node = await getNode(env.DB, nodeID);
   if (!node) return { response: json({ error: "node_not_found" }, { status: 404 }) };
+  if (node.maintenance) return { response: json({ error: "node_maintenance" }, { status: 403 }) };
   const internalNodeID = node.internal_id;
 
   const verified = await verifyLiveSessionToken({
@@ -480,7 +483,12 @@ export async function handleLiveJobWebSocket(request: Request, env: Env, sockets
       // Keep operational failures visible even when debug streams are off.
       if (slot.isCurrent(run.id)) sendLiveJobFrame(browser, "stdout", "error: live_job_failed", debugEnabled);
     }).finally(() => {
-      slot.clear(run.id);
+      // Complete every terminal path, including early errors, exactly once.
+      if (slot.isCurrent(run.id)) {
+        sendLiveJobControl(browser, "complete");
+        sendLiveJobFrame(browser, "debug", "command closed", debugEnabled);
+        slot.clear(run.id);
+      }
     });
   });
   browser.addEventListener("close", () => slot.closeActive());
@@ -526,7 +534,15 @@ async function runLiveJob(input: {
   });
   if ("error" in session) {
     sendLiveJobFrame(input.browser, "stdout", "error: live_session_expired", input.debugEnabled);
-    input.browser.close(1008, "live_session_expired");
+    safeSocketClose(input.browser, 1008, "live_session_expired");
+    return;
+  }
+  // A socket can outlive an admin edit. Check policy at command time too.
+  const node = await getNodeByInternalID(input.env.DB, input.nodeID);
+  if (!input.isCurrent()) return;
+  const denied = node && node.internal_id === input.nodeID ? nodeTaskError(node, command.tool) : "node_not_found";
+  if (denied) {
+    sendLiveJobFrame(input.browser, "stdout", `error: ${denied}`, input.debugEnabled);
     return;
   }
   // Budget is consumed before the target guard on purpose: the guard performs
@@ -620,7 +636,6 @@ async function runLiveJob(input: {
       );
     }
     sendLiveJobFrame(input.browser, "stdout", guardStopMessage(guard.error), input.debugEnabled);
-    sendLiveJobControl(input.browser, "complete");
     return;
   }
   const claims = await signAgentJobClaims(input.env, input.nodeID, command, guard.target, ipver, count, remoteDNS, input.clientIP);
@@ -788,11 +803,6 @@ async function runLiveJob(input: {
           resolve();
           return;
         }
-        // Authoritative completion: a control frame the browser always receives,
-        // independent of the debug-stream setting. The debug line stays for
-        // operators who enabled debug streams.
-        sendLiveJobControl(input.browser, "complete");
-        sendLiveJobFrame(input.browser, "debug", "command closed", input.debugEnabled);
         resolve();
       });
     });
@@ -890,6 +900,7 @@ export async function agentTokenForJobProxy(
   env: Pick<Env, "DB">,
   expectedNodeID: string,
   browserIP: string,
+  features?: string[],
 ): Promise<string> {
   const [payloadPart, signaturePart] = browserToken.split(".");
   if (!payloadPart || !signaturePart) throw new Error("malformed_token");
@@ -915,6 +926,7 @@ export async function agentTokenForJobProxy(
   if (claims.typ !== "job" || typeof claims.exp !== "number" || claims.exp <= Math.floor(Date.now() / 1000)) {
     throw new Error("bad_claims");
   }
+  if (features && !features.includes(String(claims.tool))) throw new Error("feature_disabled");
   if (claims.node !== expectedNodeID) throw new Error("node_mismatch");
   if (typeof claims.ip !== "string") throw new Error("ip_mismatch");
   if (typeof claims.nonce !== "string" || !claims.nonce) throw new Error("nonce_required");

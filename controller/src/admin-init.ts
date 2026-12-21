@@ -1,14 +1,14 @@
 import { requireAdmin } from "./admin-auth";
 import { Env } from "./config";
-import { upsertNode } from "./db";
+import { getAdminNodeBySlug, upsertNode } from "./db";
 import { nodeDomainsFromBases } from "./dns";
 import { getDNSSettings } from "./dns-settings";
 import { json, readJSON } from "./http";
-import { workerWarn } from "./log";
-import { syncNodeDNS } from "./node-ip";
+import { dnsCredentials, upsertNodeWithDNS } from "./node-ip";
 
 interface AdminNodeInitRequest {
   node_id?: string;
+  defer_dns?: boolean;
   display_name?: string;
   display_label?: string;
   public_ipv4?: string;
@@ -57,15 +57,9 @@ export async function handleAdminNodeInit(request: Request, env: Env): Promise<R
     profile_id: body.profile_id || "default",
     features: body.features,
   };
-  const saved = await upsertNode(env.DB, node);
-  let dns: Awaited<ReturnType<typeof syncNodeDNS>> | undefined;
-  if (body.public_ipv4 || body.public_ipv6) {
-    try {
-      dns = await syncNodeDNS(env, saved, null);
-    } catch (error) {
-      workerWarn("dns.sync_failed", { node: nodeID, error: error instanceof Error ? error.message : String(error) });
-      dns = undefined;
-    }
-  }
-  return json({ node: saved, ...(dns ? { dns } : {}) });
+  if (!body.public_ipv4 && !body.public_ipv6) return json({ node: await upsertNode(env.DB, node) });
+  const credentials = body.defer_dns ? null : await dnsCredentials(env);
+
+  const existing = await getAdminNodeBySlug(env.DB, nodeID);
+  return json(await upsertNodeWithDNS(env.DB, { ...node, internal_id: existing?.internal_id }, credentials));
 }
