@@ -8,6 +8,7 @@ import { dnsCredentials, upsertNodeWithDNS } from "./node-ip";
 
 interface AdminNodeInitRequest {
   node_id?: string;
+  defer_dns?: boolean;
   display_name?: string;
   display_label?: string;
   public_ipv4?: string;
@@ -56,8 +57,8 @@ export async function handleAdminNodeInit(request: Request, env: Env): Promise<R
     profile_id: body.profile_id || "default",
     features: body.features,
   };
-  const credentials = body.public_ipv4 || body.public_ipv6 ? await dnsCredentials(env) : null;
-  if (!credentials) return json({ node: await upsertNode(env.DB, node) });
+  if (!body.public_ipv4 && !body.public_ipv6) return json({ node: await upsertNode(env.DB, node) });
+  const credentials = body.defer_dns ? null : await dnsCredentials(env);
 
   const existing = await getAdminNodeBySlug(env.DB, nodeID);
   return json(await upsertNodeWithDNS(env.DB, { ...node, internal_id: existing?.internal_id }, credentials));

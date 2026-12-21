@@ -5,12 +5,12 @@ import { deleteNode, getAdminNode, getAdminNodeBySlug, listAdminNodes, NodeUpser
 import { workerLog } from "./log";
 import { importManagedCertificateBundles, listAdminManagedCertificates, nodeCertificateStates, syncManagedCertificatesToNodes } from "./certificates";
 import { getDNSSettings, saveDNSSettings } from "./dns-settings";
-import { dnsRecordsForNode, nodeDomainsFromBases } from "./dns";
+import { dnsRecordsForNode, nodeDomainsFromBases, type DNSReview } from "./dns";
 import { json, methodNotAllowed, readJSON, RequestError } from "./http";
 import { activeNodeInitToken, issueNodeInitToken } from "./node-tokens";
 import { getAgentInstallConfig, agentReleaseInfo, buildNodeInitPayload } from "./agent-download";
 import { fetchNode, nodeOrigin } from "./node-transport";
-import { dnsCredentials, syncManualNodeDNS, upsertNodeWithDNS } from "./node-ip";
+import { dnsCredentials, type DNSPlan, nodeDNSPlan, syncManualNodeDNS, upsertNodeWithDNS } from "./node-ip";
 import { latestAvailabilityByNode, listNodeEvents } from "./node-events";
 import { reportNodeAvailable, reportNodeUnavailable } from "./availability";
 import { triggerNodeSync } from "./node-trigger";
@@ -48,17 +48,17 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
   if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
   if (request.method === "GET") return json({ nodes: await attachActiveInitTokens(env, await listAdminNodes(env.DB), new URL(request.url).origin) });
   if (request.method === "DELETE") {
-    const body = await readJSON<{ id?: string; internal_id?: string }>(request);
+    const body = await readJSON<{ id?: string; internal_id?: string; review_dns?: boolean }>(request);
     const id = body.internal_id?.trim() || body.id?.trim() || "";
     if (!id) return json({ error: "id_required" }, { status: 400 });
     const node = body.internal_id ? await getAdminNode(env.DB, id) : await getAdminNodeBySlug(env.DB, id);
     const deleted = node ? await deleteNode(env.DB, node.internal_id) : false;
     if (!deleted) return json({ error: "node_not_found" }, { status: 404 });
-    return json({ deleted: true, id });
+    return json({ deleted: true, id, dns_plan: body.review_dns && node ? nodeDNSPlan(node, null) : undefined });
   }
   if (request.method !== "POST") return methodNotAllowed();
 
-  const body = await readJSON<Partial<NodeUpsert> & { internal_id?: string; auto_dns?: boolean; dns_mode?: "id" | "prefix" | "full"; dns_prefix?: string }>(request);
+  const body = await readJSON<Partial<NodeUpsert> & { internal_id?: string; auto_dns?: boolean; defer_dns?: boolean; dns_mode?: "id" | "prefix" | "full"; dns_prefix?: string }>(request);
   const nodeSlug = body.id?.trim().toLowerCase() || "";
   if (!nodeSlug || !body.domain || !body.display_name) {
     return json({ error: "id_domain_display_name_required" }, { status: 400 });
@@ -66,8 +66,7 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
   if (body.buy_url !== undefined && !isSafePublicLink(body.buy_url)) {
     return json({ error: "invalid_node_action_url" }, { status: 400 });
   }
-  const credentials = body.auto_dns === true ? await dnsCredentials(env) : null;
-  if (body.auto_dns === true && !credentials) return json({ error: "dns_config_required" }, { status: 503 });
+  const credentials = body.auto_dns === true && !body.defer_dns ? await dnsCredentials(env) : null;
   const oldNode = body.internal_id
     ? await getAdminNode(env.DB, body.internal_id)
     : await getAdminNodeBySlug(env.DB, nodeSlug);
@@ -75,7 +74,6 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
   if (body.internal_id && oldNode?.internal_id !== body.internal_id) return json({ error: "node_not_found" }, { status: 404 });
   if (body.port !== undefined && !validTCPPort(body.port)) return json({ error: "invalid_node_port" }, { status: 400 });
   const settings = body.auto_dns === true ? await getDNSSettings(env.DB) : null;
-  if (body.auto_dns === true && !settings) return json({ error: "dns_settings_required" }, { status: 503 });
   const generatedDomains =
     body.auto_dns === true && settings
       ? nodeDomainsFromBases({
@@ -114,10 +112,10 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
     ...(typeof body.display_order === "number" || body.display_order === null ? { display_order: body.display_order } : {}),
     features: body.features,
   };
-  const save = credentials
+  const save = body.auto_dns === true
     ? upsertNodeWithDNS(env.DB, input, credentials)
-    : upsertNode(env.DB, input).then((node) => ({ node, dns: undefined }));
-  const { node, dns } = await save.catch((error: unknown) => {
+    : upsertNode(env.DB, input).then((node) => ({ node, dns: undefined, dns_plan: undefined }));
+  const { node, dns, dns_plan } = await save.catch((error: unknown) => {
     // UNIQUE violations (slug/domain) are client errors, not crashes.
     if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
       const column = error.message.split("UNIQUE constraint failed:")[1]?.trim() || "";
@@ -125,7 +123,7 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
     }
     throw error;
   });
-  const saved = credentials ? node : (await getAdminNode(env.DB, node.internal_id)) ?? node;
+  const saved = dns_plan ? node : (await getAdminNode(env.DB, node.internal_id)) ?? node;
   const init = oldNode ? null : await issueNodeInitToken(env.DB, saved.internal_id);
   const install = init ? await getAgentInstallConfig(env.DB) : null;
   // Nudge the node so a config change takes effect promptly; failures are
@@ -137,6 +135,7 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
   return json({
     node: { ...saved, active_init: await activeNodeInitToken(env.DB, saved.internal_id) ?? undefined },
     ...(init && install ? { init: { ...init, ...install, ...(await buildNodeInitPayload(env, new URL(request.url).origin, init.token)) } } : {}),
+    dns_plan,
     ...(dns ? { dns } : {}),
   });
 }
@@ -346,17 +345,34 @@ export async function handleAdminNodeDNS(request: Request, env: Env): Promise<Re
   if (auth) return auth;
   const credentials = await dnsCredentials(env);
   if (!credentials) return json({ error: "dns_config_required" }, { status: 503 });
+  if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
+  const db = env.DB;
   const body = await readJSON<{
-    node_id: string;
+    node_id?: string;
     prefix?: string;
     domain?: string;
     domain_v4?: string;
     domain_v6?: string;
-    ipv4: string;
-    ipv6: string;
+    ipv4?: string;
+    ipv6?: string;
+    plan?: DNSPlan;
+    approved?: DNSReview[];
   }>(request);
+  const { plan, approved } = body;
+  if (approved && (!Array.isArray(approved) || !approved.length || approved.length > 4 ||
+      approved.some((item) => !item || typeof item.name !== "string" || item.action !== approved[0].action))) {
+    return json({ error: "invalid_dns_approval" }, { status: 400 });
+  }
+  if (plan) {
+    if (typeof plan.internal_id !== "string" || !plan.internal_id || !Array.isArray(plan.stale) || plan.stale.length > 4 ||
+        plan.stale.some((r) => !r || (r.type !== "A" && r.type !== "AAAA") || typeof r.name !== "string" || typeof r.content !== "string")) {
+      return json({ error: "invalid_dns_plan" }, { status: 400 });
+    }
+    const result = await syncManualNodeDNS(db, plan.internal_id, credentials, [], plan, approved);
+    return result ? json(result) : json({ error: "node_dns_busy" }, { status: 409 });
+  }
   const nodeID = body.node_id?.trim().toLowerCase() || "";
-  if (!nodeID || !body.ipv4 || !body.ipv6) return json({ error: "node_ip_required" }, { status: 400 });
+  if (!nodeID || (!body.ipv4 && !body.ipv6)) return json({ error: "node_ip_required" }, { status: 400 });
   const settings = await getDNSSettings(env.DB);
   if (!settings) return json({ error: "dns_settings_required" }, { status: 503 });
   const input = {
@@ -370,13 +386,11 @@ export async function handleAdminNodeDNS(request: Request, env: Env): Promise<Re
     domainV4: body.domain_v4,
     domainV6: body.domain_v6,
   };
-  if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
-  const db = env.DB;
   const node = await getAdminNodeBySlug(db, nodeID);
-  const desired = dnsRecordsForNode({ ...input, ipv4: body.ipv4, ipv6: body.ipv6 });
-  const records = await syncManualNodeDNS(db, node?.internal_id ?? `draft:${nodeID}`, credentials, desired);
-  if (!records) return json({ error: "node_dns_busy" }, { status: 409 });
-  return json({ domains: nodeDomainsFromBases(input), records });
+  const desired = dnsRecordsForNode({ ...input, ipv4: body.ipv4 || "", ipv6: body.ipv6 || "" }).filter((r) => r.content);
+  const result = await syncManualNodeDNS(db, node?.internal_id ?? `draft:${nodeID}`, credentials, desired, undefined, approved);
+  if (!result) return json({ error: "node_dns_busy" }, { status: 409 });
+  return json({ domains: nodeDomainsFromBases(input), ...result });
 }
 
 interface NodeCheckResult {

@@ -1,8 +1,8 @@
 import { Env } from "./config";
 import { acquireTaskLock, releaseTaskLock } from "./task-lock";
 import type { SqlDatabase } from "./runtime";
-import { getAdminNode, type NodeUpsert, PublicNode, upsertNode } from "./db";
-import { deleteDNSRecord, type DNSRecord, upsertDNSRecord } from "./dns";
+import { getAdminNode, listAdminNodes, type AdminNode, type NodeUpsert, PublicNode, upsertNode } from "./db";
+import { changeNodeRecord, type DNSRecord, type DNSReview } from "./dns";
 import { RequestError } from "./http";
 import { workerWarn } from "./log";
 import { getStringProjectSetting } from "./project-settings";
@@ -124,15 +124,79 @@ async function clearPendingNodeDNS(db: SqlDatabase, id: string, info: string) {
   return db.prepare("DELETE FROM node_events WHERE id = ? AND info = ?").bind(`dns_pending:${id}`, info).run();
 }
 
-export async function syncManualNodeDNS(db: SqlDatabase, id: string, credentials: Credentials, desired: DNSRecord[]) {
+export interface DNSPlan {
+  internal_id: string;
+  version: number | null;
+  create: boolean;
+  stale: DNSRecord[];
+}
+
+export function nodeDNSPlan(previous: PublicNode | null, current: AdminNode | null): DNSPlan {
+  const keys = new Set(current ? recordsFromSavedNode(current).map(dnsRecordKey) : []);
+  return {
+    internal_id: (current ?? previous!).internal_id,
+    version: current?.config_version ?? null,
+    create: !previous,
+    stale: previous ? recordsFromSavedNode(previous).filter((record) => !keys.has(dnsRecordKey(record))) : [],
+  };
+}
+
+export async function syncManualNodeDNS(
+  db: SqlDatabase, id: string, credentials: Credentials, desired: DNSRecord[], plan?: DNSPlan, approved?: DNSReview[],
+) {
   return withNodeDNSLock(db, id, async (deadline) => {
-    const pending = await pendingNodeDNS(db, id);
-    const written = [];
-    for (const record of desired) {
-      written.push(await upsertDNSRecord(credentials.token, credentials.zoneID, record, deadline));
+    if (plan) {
+      const node = await getAdminNode(db, id);
+      if ((node?.config_version ?? null) !== plan.version) throw new RequestError(409, "node_changed");
+      desired = node ? recordsFromSavedNode(node) : [];
     }
-    if (!pending) return written;
-    const covered = new Set(desired.map(dnsRecordKey));
+    return applyAdminDNS(db, id, credentials, desired, deadline, plan, approved);
+  });
+}
+
+async function applyAdminDNS(
+  db: SqlDatabase, id: string, credentials: Credentials, desired: DNSRecord[], deadline: number,
+  plan?: DNSPlan, approved?: DNSReview[],
+) {
+  const records: (DNSRecord & { action: string })[] = [];
+  const deleted: DNSRecord[] = [];
+  const review: DNSReview[] = [];
+  const failures: (DNSRecord & { reason: string })[] = [];
+  const pending = await pendingNodeDNS(db, id);
+  const deleting = approved?.[0]?.action === "delete";
+  const covered = new Set<string>();
+  async function apply(record: DNSRecord, mode: "delete" | "save" | "create") {
+    const approval = approved?.find((item) => dnsRecordKey(item) === dnsRecordKey(record));
+    if (approved && !approval && (mode !== "delete" || deleting)) return;
+    try {
+      const result = await changeNodeRecord(credentials, id, record, mode, deadline, approval);
+      if ("record_id" in result) review.push(result);
+      else if (result.action === "deleted") deleted.push(result);
+      else if (mode !== "delete") {
+        records.push(result);
+        covered.add(dnsRecordKey(record));
+      }
+    } catch (error) {
+      failures.push({ ...record, reason: error instanceof Error ? error.message : "dns_failed" });
+    }
+  }
+  if (!deleting) {
+    for (const record of desired) await apply(record, !plan || plan.create ? "create" : "save");
+  }
+  // Never remove previous addresses until all new writes have succeeded.
+  if (plan?.stale.length && !review.length && !failures.length) {
+    const inUse = new Set((await listAdminNodes(db)).flatMap((node) =>
+      [node.domain, node.domain_v4, node.domain_v6].map((name) => name?.toLowerCase())));
+    for (const record of plan.stale) {
+      if (inUse.has(record.name.toLowerCase())) {
+        failures.push({ ...record, reason: "name_in_use" });
+      } else {
+        await apply(record, "delete");
+      }
+    }
+  }
+  // Only completed writes supersede an agent retry observed before the operation.
+  if (pending && covered.size) {
     const keysToRetry = pending.keys.filter((key) => !covered.has(key));
     if (!keysToRetry.length) {
       await clearPendingNodeDNS(db, id, pending.info);
@@ -141,8 +205,8 @@ export async function syncManualNodeDNS(db: SqlDatabase, id: string, credentials
       await db.prepare("UPDATE node_events SET info = ? WHERE id = ? AND info = ?")
         .bind(info, `dns_pending:${id}`, pending.info).run();
     }
-    return written;
-  });
+  }
+  return { records, deleted, review, failures };
 }
 
 async function flushPendingDNS(db: SqlDatabase, id: string, credentials: Credentials) {
@@ -157,7 +221,12 @@ async function flushPendingDNS(db: SqlDatabase, id: string, credentials: Credent
       const current = node && recordsFromSavedNode(node);
       if (current && JSON.stringify(current) === JSON.stringify(pending.records)) {
         const desired = current.filter((record) => pending.keys.includes(dnsRecordKey(record)));
-        result = await writeNodeDNS(credentials, desired, null, deadline);
+        const records = [];
+        for (const record of desired) {
+          const written = await changeNodeRecord(credentials, id, record, "agent", deadline);
+          records.push({ ...record, action: written.action });
+        }
+        result = { records, deleted: [] };
       }
       const removed = await clearPendingNodeDNS(db, id, pending.info);
       if (removed.meta?.changes) break;
@@ -166,36 +235,25 @@ async function flushPendingDNS(db: SqlDatabase, id: string, credentials: Credent
   });
 }
 
-export async function upsertNodeWithDNS(db: SqlDatabase, input: NodeUpsert, credentials: Credentials) {
-  // Reserve the ID for creates too, so a busy lock always means nothing was saved.
+export async function upsertNodeWithDNS(db: SqlDatabase, input: NodeUpsert, credentials: Credentials | null) {
   const id = input.internal_id ?? crypto.randomUUID();
-  const result = await withNodeDNSLock(db, id, async (deadline) => {
+  const save = async (deadline?: number) => {
     const previous = input.internal_id ? await getAdminNode(db, id) : null;
     if (input.internal_id && !previous) throw new RequestError(404, "node_not_found");
     await upsertNode(db, { ...input, internal_id: id });
-    const current = await getAdminNode(db, id);
-    if (!current) throw new RequestError(404, "node_not_found");
-    const dns = await writeNodeDNS(credentials, recordsFromSavedNode(current), previous, deadline);
-    return { node: current, dns };
-  });
+    const node = await getAdminNode(db, id);
+    if (!node) throw new RequestError(404, "node_not_found");
+    const dns_plan = nodeDNSPlan(previous, node);
+    // The editor dispatches DNS separately, after receiving the saved node.
+    // Preserve inline results for existing API clients without failing a save.
+    if (!credentials || !deadline) return { node, dns_plan, dns: undefined };
+    const dns = await applyAdminDNS(db, id, credentials, recordsFromSavedNode(node), deadline, dns_plan);
+    return { node, dns_plan, dns };
+  };
+  if (!credentials) return save();
+  const result = await withNodeDNSLock(db, id, save);
   if (!result) throw new RequestError(409, "node_dns_busy");
   return result;
-}
-
-async function writeNodeDNS(credentials: Credentials, desired: ReturnType<typeof recordsFromSavedNode>, oldNode: PublicNode | null, deadline: number) {
-  const records: Array<{ type: "A" | "AAAA"; name: string; content: string; action: string }> = [];
-  for (const record of desired) {
-    records.push(await upsertDNSRecord(credentials.token, credentials.zoneID, record, deadline) as { type: "A" | "AAAA"; name: string; content: string; action: string });
-  }
-
-  const desiredKeys = new Set(desired.map(dnsRecordKey));
-  const stale = oldNode ? recordsFromSavedNode(oldNode).filter((record) => !desiredKeys.has(dnsRecordKey(record))) : [];
-  const deleted: Array<{ type: "A" | "AAAA"; name: string; action: string }> = [];
-  for (const record of stale) {
-    deleted.push(...(await deleteDNSRecord(credentials.token, credentials.zoneID, record, deadline)) as Array<{ type: "A" | "AAAA"; name: string; action: string }>);
-  }
-
-  return { records, deleted };
 }
 
 function recordsFromSavedNode(node: Pick<PublicNode, "domain" | "domain_v4" | "domain_v6" | "public_ipv4" | "public_ipv6">): Array<{ type: "A" | "AAAA"; name: string; content: string }> {
@@ -212,7 +270,7 @@ function recordsFromSavedNode(node: Pick<PublicNode, "domain" | "domain_v4" | "d
 }
 
 function dnsRecordKey(record: Pick<DNSRecord, "type" | "name">): string {
-  return `${record.type}:${record.name}`;
+  return `${record.type}:${record.name.toLowerCase()}`;
 }
 
 export async function dnsCredentials(env: Env): Promise<{ token: string; zoneID: string } | null> {

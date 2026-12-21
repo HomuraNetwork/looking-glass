@@ -20,7 +20,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
 });
 
 import { AdminNodes, formatNodeTime, type DNSConfig } from "./AdminNodes";
-import type { AdminNode } from "@/lib/api";
+import { upsertAdminNode, upsertAdminNodeDNS, type AdminNode } from "@/lib/api";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -89,6 +89,41 @@ describe("AdminNodes check refresh", () => {  let root: Root | null = null;
   afterEach(() => {
     if (root) act(() => root?.unmount());
     container?.remove();
+  });
+
+  it("reports a saved node before DNS and waits for confirmation before replacing a record", async () => {
+    const plan = { internal_id: "edge01", version: 1, stale: [], create: true };
+    const review = [{
+      action: "replace" as const, record_id: "cf-id", comment: "", zone: "zone", type: "A" as const,
+      name: "edge.example.com", content: "192.0.2.9", current: "192.0.2.1",
+    }];
+    const saved = vi.fn();
+    const onError = vi.fn();
+    vi.mocked(upsertAdminNode).mockResolvedValueOnce({ node: node(), dns_plan: plan });
+    let finish!: () => void;
+    vi.mocked(upsertAdminNodeDNS).mockReset().mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ review, records: [], failures: [], deleted: [] });
+    })).mockRejectedValueOnce(new Error("provider unavailable"));
+    await act(async () => root?.render(createElement(AdminNodes, {
+      nodes: [], dnsConfig: { ...dnsConfig, autoDNS: true }, onDNSConfig: vi.fn(), onSaved: saved, onError,
+      onRefresh: vi.fn(), busy: "", setBusy: vi.fn(),
+    })));
+    const click = async (label: string) => {
+      const button = Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.trim() === label);
+      expect(button, label).toBeDefined();
+      await act(async () => { button!.click(); });
+    };
+    await click("Add Node");
+    await click("Create Node");
+    expect(saved).toHaveBeenCalledWith("Saved edge01");
+    await act(async () => finish());
+    expect(document.body.textContent).toContain("192.0.2.1 → 192.0.2.9");
+    expect(upsertAdminNodeDNS).toHaveBeenCalledTimes(1);
+    await click("Replace listed records");
+    expect(upsertAdminNodeDNS).toHaveBeenLastCalledWith({ plan }, review);
+    expect(document.body.textContent).toContain("DNS needs manual attention");
+    expect(document.body.textContent).toContain("Saved edge01");
+    expect(onError).not.toHaveBeenCalled();
   });
 
   it("refreshes the node list after a check so the liveness badge updates in place", async () => {

@@ -3299,7 +3299,7 @@ describe("minimal control plane", () => {
     }
   });
 
-  it("syncs DNS automatically when admin saves a generated-domain node", async () => {
+  it("saves before DNS and requires a fresh confirmation to remove old records", async () => {
     const db = memoryD1();
     const { headers: adminHeaders } = await setupAdmin(db);
     await seedControlPlaneSecrets(db, { dns: true });
@@ -3313,7 +3313,11 @@ describe("minimal control plane", () => {
         const url = new URL(request.url);
         const name = url.searchParams.get("name") || "";
         if (request.method === "GET" && name.includes("lgtest-node")) {
-          return new Response(JSON.stringify({ success: true, result: [{ id: `old-${name}` }] }), { headers: { "content-type": "application/json" } });
+          const type = url.searchParams.get("type");
+          return Response.json({ success: true, result: [{
+            id: `old-${name}-${type}`, name, type, comment: "HLG admin DNS",
+            content: type === "A" ? "203.0.113.9" : "2001:db8::a",
+          }] });
         }
         if (request.method === "GET") {
           return new Response(JSON.stringify({ success: true, result: [] }), { headers: { "content-type": "application/json" } });
@@ -3350,6 +3354,7 @@ describe("minimal control plane", () => {
           public_ipv6: "2001:db8::a",
           features: ["generate204", "download"],
           auto_dns: true,
+          defer_dns: true,
           dns_mode: "id",
         }),
       }),
@@ -3357,17 +3362,76 @@ describe("minimal control plane", () => {
     );
 
     expect(accepted.status).toBe(200);
-    const body = await json<{ node: { domain: string; domain_v4: string; domain_v6: string }; dns: { records: unknown[]; deleted: unknown[] } }>(accepted);
+    const body = await json<{ node: { domain: string; domain_v4: string; domain_v6: string }; dns_plan: unknown }>(accepted);
     expect(body.node).toMatchObject({
       domain: "testnode01.lg2.example.net",
       domain_v4: "testnode01.lg2-v4.example.net",
       domain_v6: "testnode01.lg2-v6.example.net",
     });
-    expect(body.dns.records).toHaveLength(4);
-    expect(body.dns.deleted).toHaveLength(4);
-    expect(calls.filter((call) => call.method === "POST")).toHaveLength(4);
-    expect(calls.filter((call) => call.method === "DELETE")).toHaveLength(4);
+    const dnsCalls = () => calls.filter((call) => call.url.includes("/dns_records"));
+    expect(dnsCalls()).toHaveLength(0);
+    const sync = async (approved?: unknown[]) => {
+      const response = await worker.fetch(new Request("http://worker.test/api/admin/nodes/dns", {
+        method: "POST",
+        headers: { "content-type": "application/json", ...adminHeaders },
+        body: JSON.stringify({ plan: body.dns_plan, approved }),
+      }), { ...env, DB: db });
+      expect(response.status).toBe(200);
+      return json<{ records: unknown[]; review: unknown[]; deleted: unknown[] }>(response);
+    };
+    const first = await sync();
+    expect(first.records).toHaveLength(4);
+    expect(first.review).toHaveLength(4);
+    expect(dnsCalls().filter((call) => call.method === "DELETE")).toHaveLength(0);
+    expect((await sync(first.review)).deleted).toHaveLength(4);
+    expect(dnsCalls().filter((call) => call.method === "POST")).toHaveLength(4);
+    expect(dnsCalls().filter((call) => call.method === "DELETE")).toHaveLength(4);
     vi.unstubAllGlobals();
+  });
+
+  it("keeps a new node when DNS fails and rejects a changed record after confirmation", async () => {
+    const db = memoryD1();
+    const { headers } = await setupAdmin(db);
+    await seedControlPlaneSecrets(db, { dns: true });
+    await seedDnsControlSettings(db);
+    await insertDNSSettings(db);
+    const post = (path: string, body: unknown) => worker.fetch(new Request(`http://worker.test/api/admin/${path}`, {
+      method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body),
+    }), { ...env, DB: db });
+    const changes: string[] = [];
+    let address = "192.0.2.3";
+    let unavailable = true;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+      if (unavailable) return Response.json({ success: false }, { status: 503 });
+      if (init.method) changes.push(init.method);
+      const name = new URL(url).searchParams.get("name");
+      return Response.json({ success: true, result: [{ name, id: name, type: "A", content: address }] });
+    }));
+    try {
+      const saved = await post("nodes", {
+        id: "new-edge", display_name: "New", domain: "new.example.net", public_ipv4: "192.0.2.9",
+        create_only: true, auto_dns: true, defer_dns: true,
+      });
+      expect(saved.status).toBe(200);
+      const { dns_plan: plan, node } = await json<{ dns_plan: unknown; node: { internal_id: string } }>(saved);
+      const sync = async (approved?: unknown[]) => json<{ review: unknown[]; failures: unknown[] }>(
+        await post("nodes/dns", { plan, approved }),
+      );
+      expect((await sync()).failures).toHaveLength(2);
+      expect((await getAdminNode(db, node.internal_id))?.display_name).toBe("New");
+      unavailable = false;
+      const preview = await sync();
+      expect(preview.review).toHaveLength(2);
+      expect(changes).toEqual([]);
+      address = "192.0.2.4";
+      expect((await sync(preview.review)).failures).toHaveLength(2);
+      expect(changes).toEqual([]);
+      const fresh = await sync();
+      expect((await sync(fresh.review)).failures).toEqual([]);
+      expect(changes).toEqual(["PATCH", "PATCH"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("does not touch DNS when admin saves a custom node with auto DNS disabled", async () => {

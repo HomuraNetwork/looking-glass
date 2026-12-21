@@ -50,6 +50,73 @@ export function dnsRecordsForNode(input: NodeDomainBaseInput & { ipv4: string; i
   ];
 }
 
+export type DNSReview = DNSRecord & {
+  action: "replace" | "delete";
+  record_id: string;
+  current: string;
+  comment: string;
+  zone: string;
+};
+
+type ProviderRecord = { id?: string; name?: string; type?: string; content?: string; comment?: string };
+
+// TXT records for ACME have a separate lifecycle. Node writes must target
+// one exact A/AAAA record, never the first result in a shared record set.
+export async function changeNodeRecord(
+  credentials: { token: string; zoneID: string },
+  owner: string,
+  record: DNSRecord,
+  mode: "create" | "save" | "delete" | "agent",
+  deadline: number,
+  approval?: DNSReview,
+): Promise<(DNSRecord & { action: "created" | "updated" | "unchanged" | "deleted" }) | DNSReview> {
+  const { token, zoneID } = credentials;
+  const { name, type, content } = record;
+  if (type !== "A" && type !== "AAAA") throw new Error("invalid_dns_type");
+  const root = `/zones/${zoneID}/dns_records`;
+  const query = new URLSearchParams({ type, name });
+  const { result = [] } = await cloudflareFetch(token, `${root}?${query}`, {}, deadline);
+  const comment = owner.startsWith("draft:") ? "HLG admin DNS" : `HLG node ${owner}`;
+  const body = JSON.stringify({ name, type, content, comment, ttl: 300, proxied: false });
+  if (!result.length) {
+    if (approval) throw new Error("record_changed");
+    if (mode === "delete") return { ...record, action: "unchanged" };
+    await cloudflareFetch(token, root, { method: "POST", body }, deadline);
+    return { ...record, action: "created" };
+  }
+
+  const [match] = result;
+  if (result.length !== 1 || !match.id || !match.content || match.type !== type ||
+      match.name?.toLowerCase() !== name.toLowerCase()) throw new Error("ambiguous_dns_record");
+  const ours = match.comment === comment;
+  if (!ours && match.comment?.startsWith("HLG node ")) throw new Error("another_node");
+  if (mode === "delete" && (match.content !== content || (!ours && match.comment !== "HLG admin DNS"))) {
+    throw new Error("unverified_old_record");
+  }
+  if (mode === "agent" && !ours && match.comment !== "HLG admin DNS") throw new Error("unmanaged_dns_record");
+  const review: DNSReview = {
+    type, name, content, zone: zoneID, record_id: match.id, current: match.content, comment: match.comment ?? "",
+    action: mode === "delete" ? "delete" : "replace",
+  };
+  if (approval) {
+    // Reloaded after the dialog: reject stale confirmations, including a
+    // replacement with the same name but a different provider record ID.
+    if (Object.keys(review).some((key) => review[key as keyof DNSReview] !== approval[key as keyof DNSReview])) {
+      throw new Error("record_changed");
+    }
+  } else if (mode === "delete" || mode === "create" || (mode === "save" && !ours)) {
+    return review;
+  }
+  const url = `${root}/${encodeURIComponent(match.id)}`;
+  if (mode === "delete") {
+    await cloudflareFetch(token, url, { method: "DELETE" }, deadline);
+    return { ...record, action: "deleted" };
+  }
+  if (ours && match.content === content) return { ...record, action: "unchanged" };
+  await cloudflareFetch(token, url, { method: "PATCH", body }, deadline);
+  return { ...record, action: "updated" };
+}
+
 export async function upsertDNSRecord(token: string, zoneID: string, record: DNSRecord, deadline?: number): Promise<DNSRecord & { action: string }> {
   const query = new URLSearchParams({ type: record.type, name: record.name });
   const existing = await cloudflareFetch(token, `/zones/${zoneID}/dns_records?${query.toString()}`, {}, deadline);
@@ -96,7 +163,7 @@ function normalizeLabel(label: string): string {
   return label.trim().replace(/^\.+|\.+$/g, "");
 }
 
-async function cloudflareFetch(token: string, path: string, init: RequestInit = {}, deadline?: number): Promise<{ result?: Array<{ id?: string }> }> {
+async function cloudflareFetch(token: string, path: string, init: RequestInit = {}, deadline?: number): Promise<{ result?: ProviderRecord[] }> {
   // Never start a request whose timeout could outlive our per-node lease.
   if (deadline !== undefined && Date.now() + 11000 >= deadline * 1000) throw new Error("node_dns_lock_expiring");
   const response = await fetch(`https://api.cloudflare.com/client/v4${path}`, {
@@ -108,7 +175,7 @@ async function cloudflareFetch(token: string, path: string, init: RequestInit = 
       ...(init.headers ?? {}),
     },
   });
-  const body = (await response.json()) as { success?: boolean; result?: Array<{ id?: string }>; errors?: unknown };
+  const body = (await response.json()) as { success?: boolean; result?: ProviderRecord[]; errors?: unknown };
   if (!response.ok || body.success === false) throw new Error(`cloudflare_api_failed:${response.status}`);
   return body;
 }

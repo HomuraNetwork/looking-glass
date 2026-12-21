@@ -141,6 +141,29 @@ export interface AdminNodeFormInput {
   features: AdminNodeFeature[];
 }
 
+type DNSAddress = Pick<AdminDNSRecord, "type" | "name" | "content">;
+export interface AdminDNSPlan {
+  internal_id: string;
+  version: number | null;
+  create: boolean;
+  stale: DNSAddress[];
+}
+
+export interface AdminDNSReview extends DNSAddress {
+  action: "replace" | "delete";
+  record_id: string;
+  current: string;
+  comment: string;
+  zone: string;
+}
+
+export interface AdminDNSResult {
+  records: AdminDNSRecord[];
+  deleted: DNSAddress[];
+  review: AdminDNSReview[];
+  failures: (DNSAddress & { reason: string })[];
+}
+
 export interface AdminDNSInput {
   node_id: string;
   prefix?: string;
@@ -263,6 +286,7 @@ export class AdminCertificateActionError extends Error {
 }
 
 export interface AdminNodeSaveResult {
+  dns_plan?: AdminDNSPlan;
   node: AdminNode;
   init?: AdminNodeInit;
 }
@@ -458,7 +482,7 @@ export async function upsertAdminNode(input: AdminNodeFormInput, dns?: AdminNode
     method: "POST",
     credentials: "same-origin",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(buildAdminNodePayload(input, dns)),
+    body: JSON.stringify({ ...buildAdminNodePayload(input, dns), defer_dns: dns?.enabled }),
   });
   if (!response.ok) throw adminApiError(await responseError(response, "Unable to save node"));
   return (await response.json()) as AdminNodeSaveResult;
@@ -481,12 +505,12 @@ export async function checkAdminNode(id: string): Promise<AdminNodeCheck> {
   return adminPostJSON<AdminNodeCheck>("/api/admin/nodes/check", { id });
 }
 
-export async function deleteAdminNode(id: string): Promise<{ deleted: boolean; id: string }> {
+export async function deleteAdminNode(id: string, reviewDNS = false): Promise<{ deleted: boolean; id: string; dns_plan?: AdminDNSPlan }> {
   const response = await fetchWithTimeout("/api/admin/nodes", {
     method: "DELETE",
     credentials: "same-origin",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ internal_id: id }),
+    body: JSON.stringify({ internal_id: id, review_dns: reviewDNS }),
   });
   if (!response.ok) throw adminApiError(await responseError(response, "Unable to delete node"));
   return (await response.json()) as { deleted: boolean; id: string };
@@ -595,8 +619,10 @@ export async function resetAdminProjectSetting(key: string, confirm: string): Pr
   return adminPostJSON("/api/admin/project-settings", { key, reset: true, confirm });
 }
 
-export async function upsertAdminNodeDNS(input: AdminDNSInput): Promise<{ records: AdminDNSRecord[]; domains: { domain: string; domain_v4: string; domain_v6: string } }> {
-  return adminPostJSON("/api/admin/nodes/dns", input);
+export type AdminDNSRequest = AdminDNSInput | { plan: AdminDNSPlan };
+
+export async function upsertAdminNodeDNS(input: AdminDNSRequest, approved?: AdminDNSReview[]): Promise<AdminDNSResult> {
+  return adminPostJSON("/api/admin/nodes/dns", { ...input, approved });
 }
 
 export async function requestDownloadToken(node: string, turnstileToken: string, size?: string): Promise<TokenResponse> {
