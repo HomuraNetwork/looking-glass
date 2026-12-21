@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import type { Env } from "../src/config";
 import worker from "../src/index";
 import { getAdminNode } from "../src/db";
+import { changeNodeRecord } from "../src/dns";
 import { acquireTaskLock, releaseTaskLock } from "../src/task-lock";
 import { buildSignedConfig } from "../src/enroll";
 import { base64URLToBytes, bytesToBase64URL, sha256Hex, signCompact } from "../src/signing";
@@ -3387,6 +3388,31 @@ describe("minimal control plane", () => {
     expect(dnsCalls().filter((call) => call.method === "POST")).toHaveLength(4);
     expect(dnsCalls().filter((call) => call.method === "DELETE")).toHaveLength(4);
     vi.unstubAllGlobals();
+  });
+
+  it("does not claim a legacy record on an IP report or delete shared or replaced records", async () => {
+    const credentials = { token: "token", zoneID: "zone" };
+    const record = { type: "A" as const, name: "old.example.net", content: "192.0.2.1" };
+    const owned = { ...record, id: "one", comment: "HLG admin DNS" };
+    const deadline = Math.floor(Date.now() / 1000) + 180;
+    const provider = vi.fn()
+      .mockResolvedValueOnce(Response.json({ result: [owned] }))
+      .mockResolvedValueOnce(Response.json({ result: [owned] }))
+      .mockResolvedValueOnce(Response.json({ result: [owned, { ...owned, id: "two", content: "192.0.2.2" }] }))
+      .mockResolvedValueOnce(Response.json({ result: [{ ...owned, id: "recreated" }] }));
+    vi.stubGlobal("fetch", provider);
+    try {
+      const report = await changeNodeRecord(credentials, "edge", { ...record, content: "192.0.2.9" }, "agent", deadline);
+      expect(report.action).toBe("skipped");
+      const preview = await changeNodeRecord(credentials, "edge", record, "delete", deadline);
+      if (!("record_id" in preview)) throw new Error("expected deletion review");
+      const remove = () => changeNodeRecord(credentials, "edge", record, "delete", deadline, preview);
+      await expect(remove()).rejects.toThrow("ambiguous_dns_record");
+      await expect(remove()).rejects.toThrow("record_changed");
+      expect(provider.mock.calls.map(([, init]) => init.method ?? "GET")).toEqual(["GET", "GET", "GET", "GET"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("keeps a new node when DNS fails and rejects a changed record after confirmation", async () => {

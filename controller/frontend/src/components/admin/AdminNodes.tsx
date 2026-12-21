@@ -53,6 +53,21 @@ export interface DNSConfig {
   autoDNS: boolean;
 }
 
+function dnsFailureMessage(reason: string) {
+  const messages: Record<string, string> = {
+    ambiguous_dns_record: "No unique matching record. Check all addresses for this name.",
+    another_node: "Managed by another node. Kept unchanged.",
+    record_changed: "The record changed after review. Check the current value.",
+    old_record_kept: "Previous record kept because the new address could not be synced.",
+    unverified_old_record: "Ownership or previous address could not be verified. Kept unchanged.",
+    name_in_use: "Still used by a node. Kept unchanged.",
+    node_changed: "The node changed during review. Check its latest addresses.",
+    node_dns_busy: "Another DNS operation is running. Check the records when it finishes.",
+    dns_config_required: "Configure the Cloudflare zone and API token before syncing.",
+  };
+  return messages[reason] ?? reason;
+}
+
 function emptyForm(): AdminNodeFormInput {
   return {
     internal_id: undefined, id: "", domain: "", port: 443, domain_v4: "", domain_v6: "", display_name: "", display_label: "",
@@ -562,6 +577,9 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
                   onChange={(v) => onDNSConfig({ ...dnsConfig, autoDNS: v })} />
               )}
 
+              <p className="text-xs text-muted-foreground">
+                Existing records need confirmation before this node can manage them, including records from older HLG versions.
+              </p>
               <Button size="sm" variant="outline" className="w-full text-xs"
                 onClick={createDNS} disabled={dnsBusy || busy === "save"}>
                 Create DNS
@@ -652,12 +670,12 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
             <DialogTitle>{dnsProblem ? "DNS needs manual attention" : removing ? "Remove old DNS records?" : "Replace existing DNS records?"}</DialogTitle>
             <DialogDescription>
               {dnsDialog.context}. {dnsProblem
-                ? "Check these records in Cloudflare and update them manually. No further changes will be made by this request."
+                ? "Check the records in Cloudflare and update them manually."
                 : removing ? "These records are no longer needed by this node. Keep them if another service uses them."
-                : "These names already exist in Cloudflare. Replace the listed addresses and let HLG manage the records?"}
+                : "These names already exist in Cloudflare. Confirm to let HLG manage the listed records and update their addresses when this node’s IP changes."}
             </DialogDescription>
           </DialogHeader>
-          {dnsDialog.error && <p role="alert" className="break-all text-sm text-destructive">{dnsDialog.error}</p>}
+          {dnsDialog.error && <p role="alert" className="break-all text-sm text-destructive">{dnsFailureMessage(dnsDialog.error)}</p>}
           <ul className="divide-y text-sm">
             {[...dnsDialog.failures, ...dnsDialog.review].map((r) => (
               <li key={`${r.type}:${r.name}`} className="space-y-1 py-2 break-all">
@@ -665,7 +683,7 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
                 <div className="font-mono text-xs">
                   {"current" in r && r.action === "replace" ? `${r.current} → ${r.content}` : r.content}
                 </div>
-                {"reason" in r && <div className="text-xs text-destructive">{r.reason}</div>}
+                {"reason" in r && <div className="text-xs text-destructive">{dnsFailureMessage(r.reason)}</div>}
               </li>
             ))}
           </ul>

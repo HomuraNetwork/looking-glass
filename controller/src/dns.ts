@@ -69,7 +69,7 @@ export async function changeNodeRecord(
   mode: "create" | "save" | "delete" | "agent",
   deadline: number,
   approval?: DNSReview,
-): Promise<(DNSRecord & { action: "created" | "updated" | "unchanged" | "deleted" }) | DNSReview> {
+): Promise<(DNSRecord & { action: "created" | "updated" | "unchanged" | "deleted" | "skipped" }) | DNSReview> {
   const { token, zoneID } = credentials;
   const { name, type, content } = record;
   if (type !== "A" && type !== "AAAA") throw new Error("invalid_dns_type");
@@ -86,6 +86,11 @@ export async function changeNodeRecord(
   }
 
   const [match] = result;
+  // A later IP report must not claim a record the operator chose to keep.
+  // Older generic comments do not establish ownership by this node.
+  if (mode === "agent" && (result.length !== 1 || match.comment !== comment)) {
+    return { ...record, action: "skipped" };
+  }
   if (result.length !== 1 || !match.id || !match.content || match.type !== type ||
       match.name?.toLowerCase() !== name.toLowerCase()) throw new Error("ambiguous_dns_record");
   const ours = match.comment === comment;
@@ -93,7 +98,6 @@ export async function changeNodeRecord(
   if (mode === "delete" && (match.content !== content || (!ours && match.comment !== "HLG admin DNS"))) {
     throw new Error("unverified_old_record");
   }
-  if (mode === "agent" && !ours && match.comment !== "HLG admin DNS") throw new Error("unmanaged_dns_record");
   const review: DNSReview = {
     type, name, content, zone: zoneID, record_id: match.id, current: match.content, comment: match.comment ?? "",
     action: mode === "delete" ? "delete" : "replace",

@@ -184,7 +184,9 @@ async function applyAdminDNS(
     for (const record of desired) await apply(record, !plan || plan.create ? "create" : "save");
   }
   // Never remove previous addresses until all new writes have succeeded.
-  if (plan?.stale.length && !review.length && !failures.length) {
+  if (plan?.stale.length && failures.length) {
+    for (const record of plan.stale) failures.push({ ...record, reason: "old_record_kept" });
+  } else if (plan?.stale.length && !review.length) {
     const inUse = new Set((await listAdminNodes(db)).flatMap((node) =>
       [node.domain, node.domain_v4, node.domain_v6].map((name) => name?.toLowerCase())));
     for (const record of plan.stale) {
@@ -224,6 +226,7 @@ async function flushPendingDNS(db: SqlDatabase, id: string, credentials: Credent
         const records = [];
         for (const record of desired) {
           const written = await changeNodeRecord(credentials, id, record, "agent", deadline);
+          if (written.action === "skipped") workerWarn("dns.ownership_unconfirmed", { node: id, name: record.name, type: record.type });
           records.push({ ...record, action: written.action });
         }
         result = { records, deleted: [] };
