@@ -119,6 +119,7 @@ export interface AdminNode extends PublicNode {
 
 export interface AdminNodeFormInput {
   internal_id?: string;
+  initialIPs?: { ipv4: string; ipv6: string };
   id: string;
   domain: string;
   port: number;
@@ -630,6 +631,11 @@ export function buildDownloadTokenPayload(node: string, turnstileToken: string, 
 }
 
 export function buildAdminNodePayload(input: AdminNodeFormInput, dns?: AdminNodeDNSOptions) {
+  // An agent may report new addresses while the editor is open. Only send
+  // fields the operator changed, including an explicit clear.
+  const initial = input.internal_id ? input.initialIPs : undefined;
+  const ipv4 = input.public_ipv4.trim();
+  const ipv6 = input.public_ipv6.trim();
   const payload: Record<string, unknown> = {
     id: input.id.trim(),
     internal_id: input.internal_id?.trim() || undefined,
@@ -640,8 +646,8 @@ export function buildAdminNodePayload(input: AdminNodeFormInput, dns?: AdminNode
     domain_v6: input.domain_v6.trim(),
     display_name: input.display_name.trim(),
     display_label: input.display_label.trim(),
-    public_ipv4: input.public_ipv4.trim(),
-    public_ipv6: input.public_ipv6.trim(),
+    ...(ipv4 !== initial?.ipv4 ? { public_ipv4: ipv4 } : {}),
+    ...(ipv6 !== initial?.ipv6 ? { public_ipv6: ipv6 } : {}),
     description: input.description.trim(),
     buy_url: input.buy_url.trim(),
     buy_label: input.buy_label.trim(),

@@ -813,6 +813,7 @@ function nodeToForm(node: AdminNode): AdminNodeFormInput {
     display_label: node.display_label ?? "",
     public_ipv4: node.public_ipv4 ?? "",
     public_ipv6: node.public_ipv6 ?? "",
+    initialIPs: { ipv4: node.public_ipv4 ?? "", ipv6: node.public_ipv6 ?? "" },
     description: node.description ?? "",
     buy_url: node.buy_url ?? "",
     buy_label: node.buy_label ?? "",

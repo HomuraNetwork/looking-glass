@@ -179,6 +179,24 @@ describe("agent URL builders", () => {
     expect(manualDNS).not.toHaveProperty("dns_mode");
   });
 
+  it("omits untouched addresses on edit while preserving replacements and explicit clears", () => {
+    const edit: AdminNodeFormInput = {
+      id: "edge", internal_id: "node-1", display_name: "Renamed", display_label: "",
+      domain: "edge.example.com", domain_v4: "", domain_v6: "", port: 443,
+      initialIPs: { ipv4: "1.1.1.1", ipv6: "" }, public_ipv4: "1.1.1.1", public_ipv6: "",
+      dynamic_ip: true, description: "", buy_url: "", buy_label: "", bgp_url: "",
+      profile_id: "default", enabled: true, hidden: false, maintenance: false, features: ["ping"],
+    };
+    const renamed = buildAdminNodePayload(edit);
+    expect(renamed).not.toHaveProperty("public_ipv4");
+    expect(renamed).not.toHaveProperty("public_ipv6");
+    expect(renamed).not.toHaveProperty("initialIPs");
+    const changed = buildAdminNodePayload({ ...edit, public_ipv4: " 8.8.8.8 " });
+    expect(changed.public_ipv4).toBe("8.8.8.8");
+    expect(changed).not.toHaveProperty("public_ipv6");
+    expect(buildAdminNodePayload({ ...edit, public_ipv4: "" }).public_ipv4).toBe("");
+  });
+
   it("uses cookie sessions for admin API calls", async () => {
     const calls: Array<{ path: string; init?: RequestInit }> = [];
     vi.stubGlobal(
