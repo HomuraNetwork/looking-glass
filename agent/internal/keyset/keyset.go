@@ -59,3 +59,15 @@ func (ks *Keyset) PublicKey(kid, use string) (crypto.PublicKey, error) {
 	}
 	return found.key, nil
 }
+
+// Replace publishes a complete verified set in one step for both admin and public handlers.
+func (ks *Keyset) Replace(keys []config.Key) error {
+	next, err := New(keys)
+	if err != nil {
+		return err
+	}
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	ks.keys = next.keys
+	return nil
+}

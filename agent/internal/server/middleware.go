@@ -11,11 +11,13 @@ import (
 	"strconv"
 	"time"
 
+	"hlg/internal/keyset"
 	"hlg/internal/signing"
 	"hlg/internal/token"
 )
 
 type AdminVerifierConfig struct {
+	Keyset     *keyset.Keyset
 	NodeID     string
 	PublicKeys map[string]crypto.PublicKey
 	NonceCache *token.NonceCache
@@ -76,6 +78,11 @@ func (v *AdminVerifier) Verify(r *http.Request, body []byte) error {
 		return fmt.Errorf("admin timestamp outside window")
 	}
 	pub, ok := v.cfg.PublicKeys[kid]
+	if v.cfg.Keyset != nil {
+		var err error
+		pub, err = v.cfg.Keyset.PublicKey(kid, "admin_verify")
+		ok = err == nil
+	}
 	if !ok {
 		return token.ErrUnknownKID
 	}

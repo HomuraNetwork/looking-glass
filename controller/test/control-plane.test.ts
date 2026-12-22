@@ -1577,6 +1577,15 @@ describe("minimal control plane", () => {
       expect(await getProjectSetting(db, "ACME_EAB_KEY_ID")).toBe("kid-zero");
       expect(await getProjectSetting(db, "ACME_EAB_ALG")).toBe("HS256");
       expect(await getRuntimeSecretValue(db, "ACME_EAB_HMAC_KEY")).toBe("hmac-zero");
+      const repeated = await worker.fetch(
+        new Request("http://worker.test/api/admin/certificates", {
+          method: "POST",
+          headers: { "content-type": "application/json", ...adminHeaders },
+          body: JSON.stringify({ action: "zerossl_eab_register", email: "admin@example.net", onlyIfMissing: true }),
+        }), { ...env, DB: db },
+      );
+      expect(repeated.status).toBe(409);
+      expect(fetch).toHaveBeenCalledTimes(1);
     } finally {
       vi.unstubAllGlobals();
     }

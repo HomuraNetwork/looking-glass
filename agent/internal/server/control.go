@@ -8,12 +8,15 @@ import (
 	"time"
 
 	"hlg/internal/config"
+	"hlg/internal/enroll"
 	"hlg/internal/iperf"
 
 	"github.com/gorilla/websocket"
 )
 
 type ControlOptions struct {
+	PrepareKeys   func(context.Context, string) (enroll.KeyProof, error)
+	RunningBundle func() *config.SignedBundle
 	Iperf         *iperf.Manager
 	Admin         *AdminVerifier
 	Bundle        *config.SignedBundle
@@ -32,6 +35,29 @@ const (
 
 func NewControlHandler(opts ControlOptions) http.Handler {
 	mux := http.NewServeMux()
+	current := func() *config.SignedBundle {
+		if opts.RunningBundle != nil {
+			return opts.RunningBundle()
+		}
+		return opts.Bundle
+	}
+	if opts.Admin != nil && opts.PrepareKeys != nil {
+		mux.HandleFunc("POST /_lg/control/keys/prepare", func(w http.ResponseWriter, r *http.Request) {
+			var input struct {
+				Challenge string `json:"challenge"`
+			}
+			if decodeControlJSON(w, r, &input) != nil || len(input.Challenge) != 36 {
+				writeJSON(w, 400, map[string]string{"error": "invalid_challenge"})
+				return
+			}
+			proof, err := opts.PrepareKeys(r.Context(), input.Challenge)
+			if err != nil {
+				writeJSON(w, 409, map[string]string{"error": "key_preparation_failed"})
+				return
+			}
+			writeJSON(w, 200, proof)
+		})
+	}
 	mux.HandleFunc("/_lg/control/iperf/open", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
@@ -146,22 +172,24 @@ func NewControlHandler(opts ControlOptions) http.Handler {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
 			return
 		}
-		if opts.Bundle == nil {
+		bundle := current()
+		if bundle == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "config_not_loaded"})
 			return
 		}
-		writeJSON(w, http.StatusOK, opts.Bundle)
+		writeJSON(w, http.StatusOK, bundle)
 	})
 	mux.HandleFunc("/_lg/control/keyset", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
 			return
 		}
-		if opts.Bundle == nil {
+		bundle := current()
+		if bundle == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "config_not_loaded"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"keyset": opts.Bundle.Keyset})
+		writeJSON(w, http.StatusOK, map[string]any{"keyset": bundle.Keyset})
 	})
 	mux.HandleFunc("/_lg/control/sync", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

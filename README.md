@@ -230,11 +230,15 @@ The Controller can centrally manage Agent TLS certificates using:
 
 ### Upgrading existing keys
 
-New self-signed certificates and new ACME certificate requests use ECDSA P-384. Existing certificates stay in service until replacement. Renewal creates a new leaf key. Imported certificates must be replaced manually. New ACME accounts use P-384, while existing P-256 accounts retain their identity. Check CA support for ES384 before creating an account. Replacing the account key in settings does not perform an ACME account rollover.
+New self-signed and ACME certificates use ECDSA P-384. Existing certificates stay active until replaced. Imported certificates still require manual replacement.
 
-1. Upgrade the Controller first. Keep the three signing keys while upgrading all agents. An older agent cannot verify ES384 releases or configuration.
-2. Check the curve shown for each signing key in the admin panel. During a maintenance window, explicitly regenerate legacy Ed25519 signing keys and restart agents while the Controller is reachable. Rotation invalidates existing tokens and can interrupt admin operations. Confirm the running revision before relying on updates.
-3. Existing certificate delivery keys stay paired with their nodes. To migrate an old P-256 recipient, stop the old service, retain a protected backup of its data, and bootstrap the same node with a fresh init token and an empty data directory. Verify managed certificate delivery. Reinitialization replaces the old node token.
+1. Upgrade the Controller with the current keys, then upgrade every enrolled Agent to a version with migration support. Keep the Agent data directory, including its `p384/` subdirectory, private and backed up. Resolve any pending configuration or required restart first.
+2. In **System → Signing keys → Review P-384 migration**, review the nodes, signing keys and ACME options. Schedule a maintenance window. Switching signing keys invalidates outstanding signed tokens.
+3. Select **Migrate and deploy** once. Each Agent prepares its identity locally and proves continuity with its previous key. Only after all Agents are ready does the Controller switch enrolled public keys and legacy signing keys together. It re-encrypts managed certificates and requests a live reload. Node tokens are preserved. If delivery is unconfirmed, use **Retry delivery**. This does not rotate keys again or run shell commands.
+4. For an existing P-256 ACME account, the wizard uses the CA’s `keyChange` endpoint and verifies the same account URL with ES384. Finish any pending order first. If the CA response is lost, reopen the wizard to resume confirmation before renewal. An unsupported CA may require keeping the existing account key. Never overwrite it to simulate rollover.
+5. Optionally select **Reissue now** to start DNS-01 and deliver the replacement instead of waiting for renewal. ZeroSSL uses saved credentials. For a new account without EAB, save the email and explicitly accept the ZeroSSL terms in the wizard. An incomplete EAB pair requires review in **Certificates**.
+
+Keep the dialog open until completion. Node migration, account rollover and issuance are separate operations. If interrupted, review the current state and check **Certificates** for a pending order. A later failure does not undo completed steps.
 
 `config pending` means the Controller is waiting for confirmation. `restart required` means the agent downloaded the current revision but still serves older settings. Changing only metadata or synchronizing DNS does not require a restart.
 

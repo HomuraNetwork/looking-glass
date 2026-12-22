@@ -19,6 +19,7 @@ const ZEROSSL_EAB_ENDPOINT = "https://api.zerossl.com/acme/eab-credentials-email
 interface ACMEDirectory {
   newNonce: string;
   newAccount: string;
+  keyChange?: string;
   newOrder: string;
   meta?: {
     externalAccountRequired?: boolean;
@@ -490,7 +491,89 @@ export function managedCertificateDomains(settings: DNSSettings): string[] {
   return Array.from(bases).sort().map((domain) => `*.${domain}`);
 }
 
+// Keep the candidate until both the CA and local storage agree. A timeout
+// after keyChange can mean success; never register a different account on retry.
+const rolloverKey = "_acme_rollover";
+
+export async function rolloverAccount(env: Env, fetcher: typeof fetch = fetch) {
+  const db = env.DB!;
+  if (await loadPendingOrder(db)) return { status: "order_pending" };
+  const old = await readRuntimeSecretStrict(db, "ACME_ACCOUNT_JWK");
+  if (old.dbError) throw new Error("account_read_failed");
+  if (!old.value) return { status: "no_account" };
+  const original = JSON.parse(old.value) as JsonWebKey;
+  if (original.crv === "P-384") return { status: "current" };
+  if (original.crv !== "P-256") return { status: "unsupported" };
+  const directoryURL = await getStringProjectSetting(db, "ACME_DIRECTORY_URL") || DEFAULT_DIRECTORY_URL;
+  const response = await fetchACMEDirectory(fetcher, directoryURL);
+  if (!response.ok) throw new Error("directory_unavailable");
+  const directory = await response.json() as ACMEDirectory;
+  const url = directory.keyChange;
+  if (!url || !url.startsWith("https://")) return { status: "unsupported" };
+  function client(jwk: JsonWebKey): ACMEClient {
+    const { kty, crv, x, y } = jwk;
+    return { directory, fetcher, account: { jwk, publicJWK: { kty, crv, x, y } } };
+  }
+  async function lookup(c: ACMEClient) {
+    try {
+      const result = await acmeRequest(c, directory.newAccount, { onlyReturnExisting: true }, true);
+      const kid = result.headers.get("location");
+      if (!kid || result.status !== 200) throw new Error("account_not_confirmed");
+      return kid;
+    } catch (error) {
+      if (error instanceof ACMERequestError &&
+          (error.problem as { type?: string } | undefined)?.type === "urn:ietf:params:acme:error:accountDoesNotExist") return null;
+      throw error;
+    }
+  }
+  const prior = client(original);
+  const saved = await db.prepare("SELECT value FROM runtime_secrets WHERE key = ?").bind(rolloverKey).first<{value: string}>();
+  const staged: { url: string; kid: string; oldX: string; key: string } | undefined = saved && JSON.parse(saved.value);
+  if (staged && (staged.url !== url || staged.oldX !== original.x)) return { status: "account_changed" };
+  const kid = staged?.kid ?? await lookup(prior);
+  if (!kid) return { status: "account_missing" };
+  const key = staged?.key ?? await generateRuntimeSecretValue("ACME_ACCOUNT_JWK");
+  const candidate = client(JSON.parse(key));
+  const now = Math.floor(Date.now()/1000);
+  if (!staged) {
+    await db.prepare("INSERT INTO runtime_secrets (key,value,updated_at) VALUES (?,?,?)")
+      .bind(rolloverKey, JSON.stringify({ url, kid, oldX: original.x, key }), now).run();
+  }
+  const recovered = staged && await lookup(candidate);
+  if (recovered && recovered !== kid) return { status: "account_changed" };
+  if (!recovered) {
+    if (staged && await lookup(prior) !== kid) return { status: "account_changed" };
+    prior.account.kid = kid;
+    // RFC 8555 §7.3.5: sign the inner JWS with the new key, outer with the old.
+    const protectedPart = base64URLString(JSON.stringify({ alg: "ES384", jwk: candidate.account.publicJWK, url }));
+    const payload = base64URLString(JSON.stringify({ account: kid, oldKey: prior.account.publicJWK }));
+    const signature = await signAccountJWS(candidate.account.jwk, `${protectedPart}.${payload}`);
+    try {
+      await acmeRequest(prior, url, { protected: protectedPart, payload, signature }, false);
+    } catch (err) {
+      // Only discard the candidate after a definitive rejection and a fresh
+      // confirmation of the old key. A timeout can hide a successful change.
+      if (err instanceof ACMERequestError && [400, 403].includes(err.status) && await lookup(prior) === kid) {
+        await db.prepare("DELETE FROM runtime_secrets WHERE key = ? AND json_extract(value,'$.key') = ?")
+          .bind(rolloverKey, key).run();
+        return { status: "account_rejected" };
+      }
+      throw err;
+    }
+    if (await lookup(candidate) !== kid) return { status: "account_unconfirmed" };
+  }
+  const [update] = await db.batch([
+    db.prepare("UPDATE runtime_secrets SET value = ?, updated_at = ? WHERE key = 'ACME_ACCOUNT_JWK' AND value = ?")
+      .bind(key,now,old.value),
+    db.prepare("DELETE FROM runtime_secrets WHERE key = ? AND EXISTS (SELECT 1 FROM runtime_secrets WHERE key = 'ACME_ACCOUNT_JWK' AND value = ?)").bind(rolloverKey,key),
+  ]);
+  return { status: update.meta.changes ? "applied" : "account_changed" };
+}
+
 async function newACMEClient(env: Env, directoryURL: string, fetcher: typeof fetch): Promise<ACMEClient> {
+  if (await env.DB?.prepare("SELECT key FROM runtime_secrets WHERE key = ?").bind(rolloverKey).first()) {
+    throw new Error("finish_account_rollover_first");
+  }
   const account = await readRuntimeSecretStrict(env.DB, "ACME_ACCOUNT_JWK");
   if (account.dbError) throw new ServiceConfigError("ACME_ACCOUNT_JWK");
   let accountJWK = account.value;
@@ -525,7 +608,18 @@ async function ensureACMEAccount(client: ACMEClient, email: string | undefined):
   if (client.eab) {
     payload.externalAccountBinding = await externalAccountBinding(client, client.directory.newAccount);
   } else if (client.directory.meta?.externalAccountRequired === true) {
-    throw new ServiceConfigError("ACME_EAB_HMAC_KEY");
+    // EAB binds a new account. A registered key can recover its existing
+    // account without generating another credential or accepting new terms.
+    try {
+      const existing = await acmeRequest(client, client.directory.newAccount, { onlyReturnExisting: true }, true);
+      const kid = existing.headers.get("location");
+      if (!kid || existing.status !== 200) throw new Error("account_not_confirmed");
+      client.account.kid = kid;
+      return;
+    } catch (error) {
+      if (error instanceof ACMERequestError && error.status === 400) throw new ServiceConfigError("ACME_EAB_HMAC_KEY");
+      throw error;
+    }
   }
   const response = await acmeRequest(client, client.directory.newAccount, payload, true);
   const kid = response.headers.get("location");

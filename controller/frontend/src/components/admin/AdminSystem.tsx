@@ -37,6 +37,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { KeyMigration } from "./KeyMigration";
 import { AdminDNS } from "./AdminDNS";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { CertificateReissueDialog } from "./CertificateReissueDialog";
@@ -458,9 +459,13 @@ export function AdminSystem(props: Props) {
           <Card>
             <CardHeader>
               <CardTitle className="text-base">Signing keys</CardTitle>
-              <CardDescription>New keys use P-384. Upgrade all agents before rotating existing Ed25519 keys. Rotation invalidates issued tokens and requires an agent restart.</CardDescription>
+              <CardDescription>Use the migration wizard to rotate legacy keys together. Manual overrides invalidate issued tokens immediately.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
+              <KeyMigration enabled={acmeEnabled} provider={acmeProvider.value}
+                email={stringSettingValue(setting("ACME_ACCOUNT_EMAIL")?.value)}
+                eabID={stringSettingValue(setting("ACME_EAB_KEY_ID")?.value)}
+                onSetting={props.onUpdateSetting} onSecret={props.onUpdateSecret} onRefresh={props.onRefreshCertificates} />
               {["LG_TOKEN_SIGN_JWK", "LG_CONFIG_SIGN_JWK", "LG_ADMIN_SIGN_JWK"].map((key) => (
                 <SecretField key={key} secret={secret(key)} label={secret(key)?.label ?? key} {...props} />
               ))}

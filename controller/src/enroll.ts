@@ -108,12 +108,14 @@ async function consumeEnrollToken(env: Env, raw: string): Promise<EnrollTokenRow
 export async function buildSignedConfig(env: Env, nodeID: string): Promise<Record<string, unknown>> {
   if (!env.DB) throw new Error("d1_required");
   const now = Math.floor(Date.now() / 1000);
+  // Read the revision before its keys. A concurrent rotation must never
+  // publish an old verification key under the new revision.
+  const node = await getAdminNode(env.DB, nodeID);
+  if (!node) throw new Error("node_not_found");
   const tokenJwk = await getRuntimeJWK(env.DB, "LG_TOKEN_SIGN_JWK");
   const configJwk = await getRuntimeJWK(env.DB, "LG_CONFIG_SIGN_JWK");
   const adminJwk = await getRuntimeJWK(env.DB, "LG_ADMIN_SIGN_JWK");
   const [tokenKid, configKid, adminKid] = await Promise.all([kidFromJWK(tokenJwk), kidFromJWK(configJwk), kidFromJWK(adminJwk)]);
-  const node = await getAdminNode(env.DB, nodeID);
-  if (!node) throw new Error("node_not_found");
   const internalNodeID = node.internal_id;
   const limits = await configLimitsForNode(env.DB, node.profile_id || "default");
   const features = featureFlags(node.features);

@@ -607,10 +607,15 @@ func main() {
 	if len(adminKeys) == 0 {
 		logging.Fatalf("signed config bundle missing admin_verify key")
 	}
+	ks, err := keyset.New(bundle.Keyset)
+	if err != nil {
+		logging.Fatalf("%v", err)
+	}
 	syncRunner := newSyncRunner(cfg, bundle, store, publicIPs)
+	syncRunner.keys = ks
 	admin := server.NewAdminVerifier(server.AdminVerifierConfig{
 		NodeID:     cfg.NodeID,
-		PublicKeys: adminKeys,
+		Keyset:     ks,
 		NonceCache: token.NewNonceCache(token.DefaultNonceCacheCapacity, token.DefaultNonceCacheTTL),
 	})
 	iperfManager := iperf.NewManager(iperf.Config{
@@ -627,6 +632,8 @@ func main() {
 		IperfPath:   deps.UsablePath(cfg.Tools, "iperf3"),
 	})
 	handler := server.NewControlHandler(server.ControlOptions{
+		PrepareKeys:   syncRunner.prepareKeys,
+		RunningBundle: syncRunner.runningBundle,
 		Iperf:         iperfManager,
 		Admin:         admin,
 		Bundle:        bundle,
@@ -635,10 +642,6 @@ func main() {
 			return syncRunner.run(reloadCtx)
 		},
 	})
-	ks, err := keyset.New(bundle.Keyset)
-	if err != nil {
-		logging.Fatalf("%v", err)
-	}
 	verifier := token.NewVerifier(token.VerifierConfig{
 		NodeID:               cfg.NodeID,
 		Keyset:               ks,
@@ -898,6 +901,7 @@ func syncInterval(cfg config.Config, store certstore.Store) time.Duration {
 // syncRunner owns the controller-sync state so both the periodic loop and
 // controller-triggered reload requests can drive it.
 type syncRunner struct {
+	keys         *keyset.Keyset
 	mu           sync.Mutex
 	cfg          config.Config
 	activeBundle *config.SignedBundle
@@ -907,6 +911,24 @@ type syncRunner struct {
 
 func newSyncRunner(cfg config.Config, activeBundle *config.SignedBundle, store certstore.Store, publicIPs *publicIPState) *syncRunner {
 	return &syncRunner{cfg: cfg, activeBundle: activeBundle, store: store, publicIPs: publicIPs}
+}
+
+func (s *syncRunner) runningBundle() *config.SignedBundle {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.RemoteBundle
+}
+
+func (s *syncRunner) prepareKeys(ctx context.Context, challenge string) (enroll.KeyProof, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	keys, proof, err := enroll.NewClient(s.cfg).PrepareKeys(ctx, challenge)
+	if err != nil {
+		return enroll.KeyProof{}, err
+	}
+	// Retain the working public keys until the next active revision arrives.
+	both := append(append([]config.Key{}, s.cfg.RemoteBundle.Keyset...), keys...)
+	return proof, s.keys.Replace(both)
 }
 
 // run performs one sync and records the outcome. It locks so a reload request
@@ -919,17 +941,32 @@ func (s *syncRunner) run(ctx context.Context) error {
 	bundle, err := syncControllerState(ctx, s.cfg, s.activeBundle, s.store, s.publicIPs)
 	s.activeBundle = bundle
 	if active := s.cfg.RemoteBundle; active != nil && bundle != nil && bundle.Version > active.Version {
-		// The IP providers were refreshed above. Everything else is held
-		// by the handlers created at startup until the service restarts.
-		applied := sameServingConfig(active, bundle)
-		if applied {
-			s.cfg.RemoteBundle = bundle
+		applied, applyErr := s.applyLiveConfig(active, bundle)
+		if applyErr != nil {
+			return applyErr
 		}
 		if reportErr := enroll.NewClient(s.cfg).ReportConfig(ctx, bundle.Version, applied); reportErr != nil {
 			logging.Warnf("config status report failed: %v", reportErr)
 		}
 	}
 	return err
+}
+
+// The caller holds s.mu. Public IPs have already been refreshed. The
+// verification keys can be replaced live, but handler settings cannot.
+func (s *syncRunner) applyLiveConfig(active, bundle *config.SignedBundle) (bool, error) {
+	if !sameServingConfig(active, bundle) {
+		candidate := *active
+		candidate.Keyset, candidate.ConfigKID = bundle.Keyset, bundle.ConfigKID
+		if s.keys == nil || !sameServingConfig(&candidate, bundle) {
+			return false, nil
+		}
+		if err := s.keys.Replace(bundle.Keyset); err != nil {
+			return false, err
+		}
+	}
+	s.cfg.RemoteBundle = bundle
+	return true, nil
 }
 
 func sameServingConfig(a, b *config.SignedBundle) bool {

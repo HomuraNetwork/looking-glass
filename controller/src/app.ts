@@ -4,7 +4,7 @@ import { nudgeExpiringCertificateNodes } from "./cert-renewal";
 import { availabilityProbeEnabled, probeNodeAvailability, sweepStaleNodes } from "./availability";
 import { handleAgentArtifact, handleAgentDownload, handleAgentUpdate } from "./agent-download";
 import { handleDepsRequest } from "./deps-download";
-import { handleAdminCertificates, handleAdminDNSSettings, handleAdminNodeCheck, handleAdminNodeDNS, handleAdminNodeEvents, handleAdminNodeInitToken, handleAdminNodeReorder, handleAdminNodes, handleAdminProjectSettings, handleAdminRuntimeSecrets } from "./admin-api";
+import { handleAdminKeyMigration, handleAdminCertificates, handleAdminDNSSettings, handleAdminNodeCheck, handleAdminNodeDNS, handleAdminNodeEvents, handleAdminNodeInitToken, handleAdminNodeReorder, handleAdminNodes, handleAdminProjectSettings, handleAdminRuntimeSecrets } from "./admin-api";
 import { databaseReady, dbInitRequiredResponse, handleAdminDatabaseInit, inspectDatabase } from "./db-bootstrap";
 import {
   handleAdminLogin,
@@ -448,6 +448,9 @@ export async function handleRequest(request: Request, env: Env, runtime: AppRunt
       response = await handleAdminDNSSettings(request, env);
       workerLog("request.complete", { request_id: requestID, method: request.method, url: request.url, status: response.status, duration_ms: Date.now() - startedAt });
       return response;
+    }
+    if (url.pathname === "/api/admin/key-migration") {
+      return await handleAdminKeyMigration(request, env);
     }
     if (url.pathname === "/api/admin/runtime-secrets") {
       response = await handleAdminRuntimeSecrets(request, env);

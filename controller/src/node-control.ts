@@ -1,4 +1,5 @@
 import { Env } from "./config";
+import { publicOffer } from "./key-migration";
 import { autoAdvanceCertificateIssuance } from "./acme";
 import { recordDownloadUse } from "./audit";
 import { validateEncryptionPublicKey } from "./certificate-encryption";
@@ -35,6 +36,11 @@ export async function handleNodeControlKeyset(request: Request, env: Env): Promi
   if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
   const auth = await authorizedNode(request, env);
   if (!auth) return json({ error: "invalid_node_token" }, { status: 401 });
+  const challenge = new URL(request.url).searchParams.get("migration");
+  if (challenge) {
+    const offer = await publicOffer(env.DB, auth.nodeID, challenge);
+    return offer ? json(offer) : json({ error: "no_offer" }, { status: 404 });
+  }
   const config = await buildSignedConfig(env, auth.nodeID);
   return json({ keyset: config.keyset });
 }

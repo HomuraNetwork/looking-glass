@@ -502,7 +502,7 @@ export async function handleNodeControlCertBundle(request: Request, env: Env): P
     `SELECT id, bundle_id, encrypted_payload
      FROM node_certificate_bundles
      WHERE node_id = ?
-     ORDER BY created_at DESC
+     ORDER BY created_at DESC, rowid DESC
      LIMIT 1`,
   )
     .bind(auth.nodeID)

@@ -354,6 +354,16 @@ func (c *Client) decodeCertificateBundle(body []byte) (config.CertificateBundle,
 	if err != nil {
 		return config.CertificateBundle{}, err
 	}
+	if curve == ecdh.P384() && len(identity.EncryptionPrivateKey) == base64.RawURLEncoding.EncodedLen(32) {
+		// Only use a pair previously prepared by an authenticated migration.
+		raw, err := os.ReadFile(filepath.Join(c.cfg.DataDir, "p384", "agent-identity.json"))
+		if err != nil {
+			return config.CertificateBundle{}, err
+		}
+		if err = json.Unmarshal(raw, &identity); err != nil {
+			return config.CertificateBundle{}, err
+		}
+	}
 	privateBytes, err := base64.RawURLEncoding.DecodeString(identity.EncryptionPrivateKey)
 	if err != nil {
 		return config.CertificateBundle{}, err

@@ -557,7 +557,7 @@ export async function importAdminCertificate(input: AdminCertificateImportInput)
   return adminCertificatePostJSON({ action: "import", ...input });
 }
 
-export async function registerZeroSSLEAB(email: string): Promise<{
+export async function registerZeroSSLEAB(email: string, onlyIfMissing = false): Promise<{
   status: string;
   provider: string;
   email: string;
@@ -569,7 +569,7 @@ export async function registerZeroSSLEAB(email: string): Promise<{
   eab_hmac_secret: AdminRuntimeSecret;
   debug?: AdminCertificateDebug;
 }> {
-  return adminCertificatePostJSON({ action: "zerossl_eab_register", email });
+  return adminCertificatePostJSON({ action: "zerossl_eab_register", email, onlyIfMissing });
 }
 
 export async function getAdminDNSSettings(): Promise<AdminDNSSettings | null> {
@@ -893,4 +893,27 @@ export async function fetchClientTraceInfo(): Promise<ClientTraceInfo> {
     colo: data.colo || "",
     loc: data.loc || "",
   };
+}
+
+export interface MigrationPlan {
+  accountPending: boolean;
+  digest: string;
+  keys: string[];
+  nodes: { name: string; legacy: boolean; pending: boolean }[];
+}
+
+export async function reviewKeyMigration(): Promise<MigrationPlan> {
+  const response = await fetchWithTimeout("/api/admin/key-migration", { credentials: "same-origin" });
+  if (!response.ok) throw adminApiError(await responseError(response, "Unable to check node and signing keys"));
+  return response.json();
+}
+
+export async function runKeyMigration(action: "cluster" | "account" | "redeploy", digest?: string):
+    Promise<{ status: string; pending?: string[] }> {
+  const response = await fetch("/api/admin/key-migration", {
+    method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action, digest, confirm: "MIGRATE_P384" }), signal: AbortSignal.timeout(120_000),
+  });
+  if (!response.ok) throw adminApiError(await responseError(response, "Review the current state before retrying"));
+  return response.json();
 }
