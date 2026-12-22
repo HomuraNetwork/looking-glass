@@ -1500,8 +1500,17 @@ describe("minimal control plane", () => {
       );
 
       expect(response.status).toBe(502);
-      const body = await json<{ status: string; reason: string; error: string; debug: Record<string, unknown> }>(response);
-      expect(body).toMatchObject({ status: "failed", reason: "acme_request_failed:400", error: "acme_request_failed:400" });
+      const body = await json<{ status: string; reason: string; error: Record<string, unknown>; debug: Record<string, unknown> }>(response);
+      expect(body).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("urn:ietf:params:acme:error:malformed: bad account payload"),
+        error: expect.objectContaining({
+          message: expect.stringContaining("bad account payload"),
+          status: 400,
+          method: "POST",
+          url: "https://acme.test/new-account",
+        }),
+      });
       expect(body.debug.error).toMatchObject({
         name: "ACMERequestError",
         message: "acme_request_failed:400",

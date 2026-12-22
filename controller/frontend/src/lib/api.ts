@@ -920,8 +920,26 @@ export async function reviewKeyMigration(): Promise<MigrationPlan> {
   return response.json();
 }
 
-export async function runKeyMigration(action: "cluster" | "account" | "redeploy", digest?: string):
-    Promise<{ status: string; pending?: string[] }> {
+export interface KeyMigrationError {
+  message?: string;
+  status?: number;
+  method?: string;
+  url?: string;
+  problem?: unknown;
+  response?: string;
+}
+
+export interface KeyMigrationResult {
+  status: string;
+  pending?: string[];
+  reason?: string;
+  error?: KeyMigrationError;
+  warning?: string;
+  mode?: "reregister";
+  old_account_deactivated?: boolean;
+}
+
+export async function runKeyMigration(action: "cluster" | "account" | "redeploy", digest?: string): Promise<KeyMigrationResult> {
   const response = await fetch("/api/admin/key-migration", {
     method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" },
     body: JSON.stringify({ action, digest, confirm: "MIGRATE_P384" }), signal: AbortSignal.timeout(120_000),
