@@ -84,6 +84,53 @@ export class ACMERequestError extends Error {
   }
 }
 
+export interface ACMEErrorInfo {
+  message: string;
+  status?: number;
+  method?: string;
+  url?: string;
+  problem?: unknown;
+  response?: string;
+}
+
+/**
+ * Translate an ACME failure into the real CA response so administrators can
+ * diagnose the failure instead of seeing only a generic retry message.
+ */
+export function describeACMEError(error: unknown): ACMEErrorInfo {
+  if (error instanceof ACMERequestError) {
+    const problem = error.problem && typeof error.problem === "object"
+      ? error.problem as Record<string, unknown>
+      : undefined;
+    const type = typeof problem?.type === "string" ? problem.type : "";
+    const detail = typeof problem?.detail === "string" ? problem.detail : "";
+    const message = [error.message, type, detail].filter(Boolean).join(": ");
+    return {
+      message,
+      status: error.status,
+      method: error.method,
+      url: error.url,
+      problem: error.problem,
+      response: error.responseBody.slice(0, 4096),
+    };
+  }
+  if (error instanceof Error) return { message: error.message };
+  return { message: String(error) };
+}
+
+export class ACMEStepError extends Error {
+  readonly step: string;
+  readonly info: ACMEErrorInfo;
+
+  constructor(step: string, error: unknown) {
+    const info = describeACMEError(error);
+    super(info.message);
+    this.name = "ACMEStepError";
+    this.step = step;
+    this.info = info;
+  }
+}
+
 export async function requestZeroSSLEABCredentials(
   email: string,
   fetcher: typeof fetch = fetch,
@@ -491,89 +538,125 @@ export function managedCertificateDomains(settings: DNSSettings): string[] {
   return Array.from(bases).sort().map((domain) => `*.${domain}`);
 }
 
-// Keep the candidate until both the CA and local storage agree. A timeout
-// after keyChange can mean success; never register a different account on retry.
-const rolloverKey = "_acme_rollover";
+function accountClient(directory: ACMEDirectory, jwk: JsonWebKey, fetcher: typeof fetch): ACMEClient {
+  const { kty, crv, x, y } = jwk;
+  return { directory, fetcher, account: { jwk, publicJWK: { kty, crv, x, y } } };
+}
 
-export async function rolloverAccount(env: Env, fetcher: typeof fetch = fetch) {
+async function lookupAccount(client: ACMEClient): Promise<string | null> {
+  try {
+    const result = await acmeRequest(client, client.directory.newAccount, { onlyReturnExisting: true }, true);
+    const kid = result.headers.get("location");
+    if (!kid || result.status !== 200) throw new Error("account_not_confirmed");
+    return kid;
+  } catch (error) {
+    if (error instanceof ACMERequestError &&
+        (error.problem as { type?: string } | undefined)?.type === "urn:ietf:params:acme:error:accountDoesNotExist") return null;
+    throw error;
+  }
+}
+
+async function fetchDirectory(fetcher: typeof fetch, directoryURL: string): Promise<ACMEDirectory> {
+  try {
+    const response = await fetchACMEDirectory(fetcher, directoryURL);
+    if (!response.ok) throw await acmeHTTPError("acme_directory_failed", response, directoryURL, "GET");
+    return await response.json() as ACMEDirectory;
+  } catch (error) {
+    throw new ACMEStepError("prepare", error);
+  }
+}
+
+/**
+ * Manually re-register the ACME account with a fresh P-384 key. This does not
+ * use keyChange and does not create any pending rollover state. The old key
+ * stays untouched until the new account is registered and confirmed; a
+ * failure reports which step failed and never deactivates the old account.
+ */
+export async function reregisterAccount(env: Env, fetcher: typeof fetch = fetch) {
   const db = env.DB!;
-  if (await loadPendingOrder(db)) return { status: "order_pending" };
+  if (await loadPendingOrder(db)) {
+    return {
+      status: "order_pending",
+      reason: "Finish or cancel the existing certificate order before re-registering the ACME account.",
+    };
+  }
   const old = await readRuntimeSecretStrict(db, "ACME_ACCOUNT_JWK");
-  if (old.dbError) throw new Error("account_read_failed");
-  if (!old.value) return { status: "no_account" };
-  const original = JSON.parse(old.value) as JsonWebKey;
-  if (original.crv === "P-384") return { status: "current" };
-  if (original.crv !== "P-256") return { status: "unsupported" };
+  if (old.dbError) throw new ACMEStepError("prepare", new Error("account_read_failed"));
+  if (!old.value) {
+    return { status: "no_account", reason: "No ACME account key is stored yet." };
+  }
+  let original: JsonWebKey;
+  try {
+    original = JSON.parse(old.value) as JsonWebKey;
+  } catch {
+    throw new ACMEStepError("prepare", new ServiceConfigError("ACME_ACCOUNT_JWK"));
+  }
+  if (original.crv === "P-384") {
+    return { status: "current", reason: "The ACME account already uses a P-384 key." };
+  }
+  if (original.crv !== "P-256") {
+    return { status: "unsupported", reason: "Only P-256 or P-384 ACME account keys are supported." };
+  }
   const directoryURL = await getStringProjectSetting(db, "ACME_DIRECTORY_URL") || DEFAULT_DIRECTORY_URL;
-  const response = await fetchACMEDirectory(fetcher, directoryURL);
-  if (!response.ok) throw new Error("directory_unavailable");
-  const directory = await response.json() as ACMEDirectory;
-  const url = directory.keyChange;
-  if (!url || !url.startsWith("https://")) return { status: "unsupported" };
-  function client(jwk: JsonWebKey): ACMEClient {
-    const { kty, crv, x, y } = jwk;
-    return { directory, fetcher, account: { jwk, publicJWK: { kty, crv, x, y } } };
-  }
-  async function lookup(c: ACMEClient) {
-    try {
-      const result = await acmeRequest(c, directory.newAccount, { onlyReturnExisting: true }, true);
-      const kid = result.headers.get("location");
-      if (!kid || result.status !== 200) throw new Error("account_not_confirmed");
-      return kid;
-    } catch (error) {
-      if (error instanceof ACMERequestError &&
-          (error.problem as { type?: string } | undefined)?.type === "urn:ietf:params:acme:error:accountDoesNotExist") return null;
-      throw error;
+  const directory = await fetchDirectory(fetcher, directoryURL);
+  const provider = await getStringProjectSetting(db, "ACME_PROVIDER");
+  const directoryRequiresEAB = directory.meta?.externalAccountRequired === true;
+  const requiresEAB = directoryRequiresEAB || providerUsesExternalAccountBinding(provider);
+  let eab: ACMEExternalAccountBinding | undefined;
+  if (requiresEAB) {
+    const eabKeyID = await getStringProjectSetting(db, "ACME_EAB_KEY_ID");
+    const eabHMACKey = await getRuntimeSecret(db, "ACME_EAB_HMAC_KEY");
+    if (!eabKeyID || !eabHMACKey) {
+      const missing = [
+        !eabKeyID ? "ACME_EAB_KEY_ID" : "",
+        !eabHMACKey ? "ACME_EAB_HMAC_KEY" : "",
+      ].filter(Boolean).join(", ");
+      return {
+        status: "eab_required",
+        reason: `This ACME provider requires EAB credentials to register a new account. Missing: ${missing}. Save or generate EAB credentials in Certificates first.`,
+      };
     }
+    eab = await loadExternalAccountBinding(env, true);
+    if (!eab) throw new ACMEStepError("prepare", new ServiceConfigError("ACME_EAB_HMAC_KEY"));
   }
-  const prior = client(original);
-  const saved = await db.prepare("SELECT value FROM runtime_secrets WHERE key = ?").bind(rolloverKey).first<{value: string}>();
-  const staged: { url: string; kid: string; oldX: string; key: string } | undefined = saved && JSON.parse(saved.value);
-  if (staged && (staged.url !== url || staged.oldX !== original.x)) return { status: "account_changed" };
-  const kid = staged?.kid ?? await lookup(prior);
-  if (!kid) return { status: "account_missing" };
-  const key = staged?.key ?? await generateRuntimeSecretValue("ACME_ACCOUNT_JWK");
-  const candidate = client(JSON.parse(key));
-  const now = Math.floor(Date.now()/1000);
-  if (!staged) {
-    await db.prepare("INSERT INTO runtime_secrets (key,value,updated_at) VALUES (?,?,?)")
-      .bind(rolloverKey, JSON.stringify({ url, kid, oldX: original.x, key }), now).run();
+
+  const candidateKey = await generateRuntimeSecretValue("ACME_ACCOUNT_JWK");
+  const candidateJwk = JSON.parse(candidateKey) as JsonWebKey;
+  const candidate = accountClient(directory, candidateJwk, fetcher);
+  candidate.eab = eab;
+  try {
+    const email = await getStringProjectSetting(db, "ACME_ACCOUNT_EMAIL");
+    await ensureACMEAccount(candidate, email);
+  } catch (error) {
+    throw new ACMEStepError("register", error);
   }
-  const recovered = staged && await lookup(candidate);
-  if (recovered && recovered !== kid) return { status: "account_changed" };
-  if (!recovered) {
-    if (staged && await lookup(prior) !== kid) return { status: "account_changed" };
-    prior.account.kid = kid;
-    // RFC 8555 §7.3.5: sign the inner JWS with the new key, outer with the old.
-    const protectedPart = base64URLString(JSON.stringify({ alg: "ES384", jwk: candidate.account.publicJWK, url }));
-    const payload = base64URLString(JSON.stringify({ account: kid, oldKey: prior.account.publicJWK }));
-    const signature = await signAccountJWS(candidate.account.jwk, `${protectedPart}.${payload}`);
-    try {
-      await acmeRequest(prior, url, { protected: protectedPart, payload, signature }, false);
-    } catch (err) {
-      // Only discard the candidate after a definitive rejection and a fresh
-      // confirmation of the old key. A timeout can hide a successful change.
-      if (err instanceof ACMERequestError && [400, 403].includes(err.status) && await lookup(prior) === kid) {
-        await db.prepare("DELETE FROM runtime_secrets WHERE key = ? AND json_extract(value,'$.key') = ?")
-          .bind(rolloverKey, key).run();
-        return { status: "account_rejected" };
-      }
-      throw err;
-    }
-    if (await lookup(candidate) !== kid) return { status: "account_unconfirmed" };
+  const newKid = candidate.account.kid || "";
+  if (!newKid) throw new ACMEStepError("register", new Error("acme_account_kid_missing"));
+  let confirmed: string | null;
+  try {
+    confirmed = await lookupAccount(candidate);
+  } catch (error) {
+    throw new ACMEStepError("confirm", error);
   }
-  const [update] = await db.batch([
-    db.prepare("UPDATE runtime_secrets SET value = ?, updated_at = ? WHERE key = 'ACME_ACCOUNT_JWK' AND value = ?")
-      .bind(key,now,old.value),
-    db.prepare("DELETE FROM runtime_secrets WHERE key = ? AND EXISTS (SELECT 1 FROM runtime_secrets WHERE key = 'ACME_ACCOUNT_JWK' AND value = ?)").bind(rolloverKey,key),
-  ]);
-  return { status: update.meta.changes ? "applied" : "account_changed" };
+  if (confirmed !== newKid) {
+    throw new ACMEStepError("confirm", new Error("The new ACME account was not confirmed by the CA."));
+  }
+
+  let result;
+  try {
+    result = await db.prepare(
+      "UPDATE runtime_secrets SET value = ?, updated_at = ? WHERE key = 'ACME_ACCOUNT_JWK' AND value = ?",
+    ).bind(candidateKey, Math.floor(Date.now() / 1000), old.value).run();
+  } catch (error) {
+    throw new ACMEStepError("save", error);
+  }
+  if (!result.meta?.changes) {
+    throw new ACMEStepError("save", new Error("The ACME account key changed while re-registering; review the current state."));
+  }
+  return { status: "applied", mode: "reregister" };
 }
 
 async function newACMEClient(env: Env, directoryURL: string, fetcher: typeof fetch): Promise<ACMEClient> {
-  if (await env.DB?.prepare("SELECT key FROM runtime_secrets WHERE key = ?").bind(rolloverKey).first()) {
-    throw new Error("finish_account_rollover_first");
-  }
   const account = await readRuntimeSecretStrict(env.DB, "ACME_ACCOUNT_JWK");
   if (account.dbError) throw new ServiceConfigError("ACME_ACCOUNT_JWK");
   let accountJWK = account.value;
@@ -587,7 +670,12 @@ async function newACMEClient(env: Env, directoryURL: string, fetcher: typeof fet
   const directoryResponse = await fetchACMEDirectory(fetcher, directoryURL);
   if (!directoryResponse.ok) throw await acmeHTTPError("acme_directory_failed", directoryResponse, directoryURL, "GET");
   const directory = (await directoryResponse.json()) as ACMEDirectory;
-  return { directory, account: { jwk, publicJWK }, eab: await loadExternalAccountBinding(env), fetcher };
+  return {
+    directory,
+    account: { jwk, publicJWK },
+    eab: await loadExternalAccountBinding(env, directory.meta?.externalAccountRequired === true),
+    fetcher,
+  };
 }
 
 async function fetchACMEDirectory(fetcher: typeof fetch, directoryURL: string): Promise<Response> {
@@ -627,9 +715,9 @@ async function ensureACMEAccount(client: ACMEClient, email: string | undefined):
   client.account.kid = kid;
 }
 
-async function loadExternalAccountBinding(env: Env): Promise<ACMEExternalAccountBinding | undefined> {
+async function loadExternalAccountBinding(env: Env, directoryRequiresEAB = false): Promise<ACMEExternalAccountBinding | undefined> {
   const provider = await getStringProjectSetting(env.DB, "ACME_PROVIDER");
-  if (!providerUsesExternalAccountBinding(provider)) return undefined;
+  if (!directoryRequiresEAB && !providerUsesExternalAccountBinding(provider)) return undefined;
   const keyID = await getStringProjectSetting(env.DB, "ACME_EAB_KEY_ID");
   const hmacKey = await getRuntimeSecret(env.DB, "ACME_EAB_HMAC_KEY");
   if (!keyID && !hmacKey) return undefined;

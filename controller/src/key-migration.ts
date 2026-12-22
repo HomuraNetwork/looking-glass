@@ -38,7 +38,6 @@ async function snapshot(db: SqlDatabase) {
 export async function migrationPlan(db: SqlDatabase) {
   const { nodes, signers, digest } = await snapshot(db);
   return {
-    accountPending: !!await db.prepare("SELECT key FROM runtime_secrets WHERE key = ?").bind("_acme_rollover").first(),
     digest, keys: signers.filter(s => s.legacy).map(s => s.key),
     nodes: nodes.map(n => ({ name: n.name, legacy: n.identity.length !== 130 || n.recipient?.length !== 130,
       pending: n.applied !== n.revision })),

@@ -4,9 +4,14 @@ import { wrapSqliteDatabase } from "./sqlite";
 import { applyMigrations } from "../src/db-bootstrap";
 import { upsertNode } from "../src/db";
 import { generateRuntimeSecretValue, setRuntimeSecret } from "../src/runtime-secrets";
+import { setProjectSetting } from "../src/project-settings";
+import { saveDNSSettings } from "../src/dns-settings";
 import { bytesToBase64URL, publicKeyFromJWK } from "../src/signing";
 import { migrateKeys, migrationPlan, publicOffer, redeployKeys } from "../src/key-migration";
-import { rolloverAccount } from "../src/acme";
+import {
+  ACMERequestError, ACMEStepError, beginManagedCertificateOrder, describeACMEError,
+  reregisterAccount,
+} from "../src/acme";
 
 afterEach(() => { vi.unstubAllGlobals(); });
 
@@ -74,46 +79,223 @@ it("requires every proof, switches one revision and retries only delivery", asyn
   expect(await db.prepare("SELECT DISTINCT config_version FROM nodes").all().then(r => r.results)).toEqual([{ config_version: 2 }]);
 });
 
-it.each(["timeout", "rejected"])("handles ACME keyChange %s without a second registration", async outcome => {
-  const db = await database();
+function mockEABDirectory(oldX: string, options: { oldActive?: boolean; newX?: string } = {}) {
+  const ca = "https://acme.zerossl.com/v2/DV90/";
+  const oldKid = ca + "account/old";
+  const newKid = ca + "account/new";
+  const oldActive = options.oldActive ?? true;
+  let newActive = options.newX ?? null;
+  let registrations = 0;
+  let oldAccountRequests = 0;
+  let keyChangeCalls = 0;
+  const decode = (value: string) => JSON.parse(Buffer.from(value, "base64url").toString()) as Record<string, unknown>;
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (!init?.method) {
+      return Response.json({
+        newNonce: ca + "nonce",
+        newAccount: ca + "accounts",
+        newOrder: ca + "order",
+        keyChange: ca + "keyChange",
+        meta: { externalAccountRequired: true },
+      });
+    }
+    if (url === ca + "nonce") return new Response(null, { headers: { "replay-nonce": crypto.randomUUID() } });
+    const body = JSON.parse(String(init.body)) as { protected: string; payload: string };
+    const header = decode(body.protected);
+    const payload = body.payload ? decode(body.payload) : {};
+    if (url === ca + "keyChange") {
+      keyChangeCalls += 1;
+      throw new Error("keyChange must not be called");
+    }
+    if (url === oldKid) {
+      oldAccountRequests += 1;
+      throw new Error("old ACME account must not be deactivated");
+    }
+    if (url === ca + "accounts") {
+      if (payload.onlyReturnExisting === true) {
+        const jwk = header.jwk as Record<string, unknown>;
+        if (oldActive && jwk.x === oldX) return Response.json({}, { headers: { location: oldKid } });
+        if (newActive && jwk.x === newActive) return Response.json({}, { headers: { location: newKid } });
+        return Response.json({ type: "urn:ietf:params:acme:error:accountDoesNotExist" }, { status: 400 });
+      }
+      expect(header.jwk).toMatchObject({ crv: "P-384" });
+      expect(payload).toMatchObject({
+        termsOfServiceAgreed: true,
+        contact: ["mailto:admin@example.test"],
+      });
+      expect(payload.externalAccountBinding).toBeTruthy();
+      registrations += 1;
+      newActive = String((header.jwk as Record<string, unknown>).x);
+      return Response.json({}, { status: 201, headers: { location: newKid } });
+    }
+    throw new Error(`unexpected request: ${url}`);
+  };
+  return {
+    ca, oldKid, newKid, fetcher,
+    stats: () => ({ registrations, oldAccountRequests, keyChangeCalls }),
+  };
+}
+
+async function seedACMEAccount(db: Awaited<ReturnType<typeof database>>) {
   const old = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
   const jwk = await crypto.subtle.exportKey("jwk", old.privateKey);
-  await setRuntimeSecret(db, "ACME_ACCOUNT_JWK", JSON.stringify(jwk));
-  const ca = "https://ca.example.org/";
-  const kid = ca + "account/1";
-  let changes = 0, active = jwk.x;
-  const decode = (s: string) => JSON.parse(Buffer.from(s, "base64url").toString());
+  const value = JSON.stringify(jwk);
+  await setRuntimeSecret(db, "ACME_ACCOUNT_JWK", value);
+  await setProjectSetting(db, "ACME_PROVIDER", "zerossl");
+  await setProjectSetting(db, "ACME_ACCOUNT_EMAIL", "admin@example.test");
+  await setProjectSetting(db, "ACME_EAB_KEY_ID", "eab-kid");
+  await setRuntimeSecret(db, "ACME_EAB_HMAC_KEY", "eab-hmac");
+  return { jwk, value };
+}
+
+it("re-registers an ACME account with a P-384 key only after confirmation", async () => {
+  const db = await database();
+  const { jwk, value } = await seedACMEAccount(db);
+  const mock = mockEABDirectory(jwk.x!);
+  await setProjectSetting(db, "ACME_DIRECTORY_URL", mock.ca);
+
+  expect(await reregisterAccount({ DB: db }, mock.fetcher)).toEqual({ status: "applied", mode: "reregister" });
+  expect(mock.stats()).toEqual({ registrations: 1, oldAccountRequests: 0, keyChangeCalls: 0 });
+  const row = await db.prepare("SELECT value FROM runtime_secrets WHERE key='ACME_ACCOUNT_JWK'").first<{ value: string }>();
+  expect(JSON.parse(row!.value)).toMatchObject({ crv: "P-384" });
+  expect(JSON.parse(row!.value)).not.toEqual(JSON.parse(value));
+  expect(await db.prepare("SELECT value_json FROM project_settings WHERE key='ACME_EAB_KEY_ID'").first()).toEqual({ value_json: JSON.stringify("eab-kid") });
+});
+
+it("keeps the old key after a rejected registration and does not block renewal", async () => {
+  const db = await database();
+  const { jwk, value } = await seedACMEAccount(db);
+  const ca = "https://acme.zerossl.com/v2/DV90/";
+  await setProjectSetting(db, "ACME_DIRECTORY_URL", ca);
+  await setProjectSetting(db, "ACME_ENABLED", true);
+  await setProjectSetting(db, "CLOUDFLARE_ZONE_ID", "zone-id");
+  await setRuntimeSecret(db, "CLOUDFLARE_DNSUPDATE_API_KEY", "dns-token");
+  await saveDNSSettings(db, { base: "example.org", v4_base: "", v6_base: "", single_base: true });
+  const oldKid = ca + "account/old";
+  const orderURL = ca + "order/1";
+  const authzURL = ca + "authz/1";
+  const finalizeURL = ca + "finalize/1";
+  const decode = (value: string) => JSON.parse(Buffer.from(value, "base64url").toString()) as Record<string, unknown>;
+  let registrationAttempts = 0;
   const fetcher: typeof fetch = async (input, init) => {
-    if (!init?.method) return Response.json({ newNonce: ca+"nonce", newAccount: ca+"accounts", keyChange: ca+"change",
-      meta: { externalAccountRequired: true } });
-    if (String(input) === ca+"nonce") return new Response(null, { headers: { "replay-nonce": crypto.randomUUID() } });
-    const body = JSON.parse(String(init.body));
-    const header = decode(body.protected), payload = decode(body.payload);
-    if (String(input) === ca+"accounts") {
-      expect(payload).toEqual({ onlyReturnExisting: true });
-      if (header.jwk.x !== active) return Response.json({ type: "urn:ietf:params:acme:error:accountDoesNotExist" }, { status: 400 });
-      return Response.json({}, { headers: { location: kid } });
+    const url = String(input);
+    if (!init?.method) {
+      return Response.json({
+        newNonce: ca + "nonce",
+        newAccount: ca + "accounts",
+        newOrder: ca + "new-order",
+        meta: { externalAccountRequired: true },
+      });
     }
-    expect(String(input)).toBe(ca+"change");
-    expect(header).toMatchObject({ alg: "ES256", kid });
-    expect(decode(payload.payload)).toMatchObject({ account: kid, oldKey: { x: jwk.x } });
-    const inner = decode(payload.protected);
-    expect(inner).toMatchObject({ alg: "ES384", url: ca+"change", jwk: { crv: "P-384" } });
-    expect(inner.nonce).toBeUndefined();
-    expect(inner.jwk.d).toBeUndefined();
-    changes++;
-    if (outcome === "rejected") return Response.json({}, { status: 400 });
-    active = inner.jwk.x;
-    throw new Error("response_lost");
+    if (url === ca + "nonce") return new Response(null, { headers: { "replay-nonce": crypto.randomUUID() } });
+    if (url === ca + "accounts") {
+      const body = JSON.parse(String(init.body)) as { protected: string; payload: string };
+      const header = decode(body.protected);
+      const payload = body.payload ? decode(body.payload) : {};
+      if (payload.onlyReturnExisting === true) {
+        return Response.json({ type: "urn:ietf:params:acme:error:accountDoesNotExist" }, { status: 400 });
+      }
+      registrationAttempts += 1;
+      if ((header.jwk as Record<string, unknown>).crv === "P-384") {
+        return Response.json(
+          { type: "urn:ietf:params:acme:error:externalAccountBinding", detail: "EAB rejected by CA" },
+          { status: 400 },
+        );
+      }
+      return Response.json({}, { status: 201, headers: { location: oldKid } });
+    }
+    if (url === ca + "new-order") {
+      return Response.json(
+        { status: "pending", authorizations: [authzURL], finalize: finalizeURL },
+        { status: 201, headers: { location: orderURL } },
+      );
+    }
+    if (url === authzURL) {
+      return Response.json({
+        status: "pending",
+        identifier: { type: "dns", value: "*.example.org" },
+        challenges: [{ type: "dns-01", url: ca + "challenge/1", token: "tok" }],
+      });
+    }
+    if (url.includes("api.cloudflare.com/client/v4/zones/zone-id/dns_records")) {
+      return Response.json({ success: true, result: [] });
+    }
+    throw new Error(`unexpected request: ${url}`);
   };
-  if (outcome === "timeout") {
-    await expect(rolloverAccount({ DB: db }, fetcher)).rejects.toThrow("response_lost");
-    expect(await rolloverAccount({ DB: db }, fetcher)).toEqual({ status: "applied" });
-  } else {
-    expect(await rolloverAccount({ DB: db }, fetcher)).toEqual({ status: "account_rejected" });
-  }
-  expect(changes).toBe(1);
-  expect(await db.prepare("SELECT key FROM runtime_secrets WHERE key='_acme_rollover'").first()).toBeNull();
-  const row = await db.prepare("SELECT value FROM runtime_secrets WHERE key='ACME_ACCOUNT_JWK'").first<{value:string}>();
-  expect(JSON.parse(row!.value).x).toBe(active);
+
+  vi.stubGlobal("fetch", fetcher);
+  const rejected = await reregisterAccount({ DB: db }, fetcher).catch((error: unknown) => error);
+  expect(rejected).toBeInstanceOf(ACMEStepError);
+  expect(rejected).toMatchObject({ step: "register" });
+  expect((rejected as Error).message).toContain("EAB rejected by CA");
+  expect(await db.prepare("SELECT value FROM runtime_secrets WHERE key='ACME_ACCOUNT_JWK'").first()).toEqual({ value });
+  expect(registrationAttempts).toBe(1);
+
+  const order = await beginManagedCertificateOrder({ DB: db }, fetcher);
+  expect(order.status).toBe("dns_added");
+  expect(registrationAttempts).toBe(2);
+  expect(await db.prepare("SELECT value FROM runtime_secrets WHERE key='ACME_ACCOUNT_JWK'").first()).toEqual({ value });
+});
+
+it("keeps the old key and does not deactivate the old account when the D1 save fails", async () => {
+  const db = await database();
+  const { jwk, value } = await seedACMEAccount(db);
+  const mock = mockEABDirectory(jwk.x!);
+  await setProjectSetting(db, "ACME_DIRECTORY_URL", mock.ca);
+  const faultyDb = {
+    prepare(sql: string) {
+      if (sql.includes("UPDATE runtime_secrets SET value") && sql.includes("ACME_ACCOUNT_JWK")) {
+        return {
+          bind() {
+            return { async run() { throw new Error("d1_write_failed"); } };
+          },
+        };
+      }
+      return db.prepare(sql);
+    },
+    batch: db.batch.bind(db),
+  } as unknown as typeof db;
+
+  const error = await reregisterAccount({ DB: faultyDb }, mock.fetcher).catch((err: unknown) => err);
+  expect(error).toBeInstanceOf(ACMEStepError);
+  expect(error).toMatchObject({ step: "save" });
+  expect((error as Error).message).toContain("d1_write_failed");
+  expect(mock.stats()).toEqual({ registrations: 1, oldAccountRequests: 0, keyChangeCalls: 0 });
+  expect(await db.prepare("SELECT value FROM runtime_secrets WHERE key='ACME_ACCOUNT_JWK'").first()).toEqual({ value });
+});
+
+it("requires saved EAB credentials before registering a replacement account", async () => {
+  const db = await database();
+  const old = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  await setRuntimeSecret(db, "ACME_ACCOUNT_JWK", JSON.stringify(await crypto.subtle.exportKey("jwk", old.privateKey)));
+  await setProjectSetting(db, "ACME_PROVIDER", "zerossl");
+  await setProjectSetting(db, "ACME_DIRECTORY_URL", "https://acme.zerossl.com/v2/DV90/");
+  const fetcher: typeof fetch = async (_input, init) => {
+    if (!init?.method) return Response.json({
+      newNonce: "https://acme.zerossl.com/v2/DV90/nonce",
+      newAccount: "https://acme.zerossl.com/v2/DV90/accounts",
+      newOrder: "https://acme.zerossl.com/v2/DV90/order",
+      meta: { externalAccountRequired: true },
+    });
+    throw new Error("unexpected request before EAB check");
+  };
+  const result = await reregisterAccount({ DB: db }, fetcher);
+  expect(result).toMatchObject({ status: "eab_required" });
+  expect(result.reason).toContain("ACME_EAB_KEY_ID");
+  expect(result.reason).toContain("ACME_EAB_HMAC_KEY");
+});
+
+it("reports the real CA response for administrator diagnostics", () => {
+  const problem = { type: "urn:ietf:params:acme:error:serverInternal", detail: "Not yet implemented", status: 500 };
+  const info = describeACMEError(new ACMERequestError("acme_request_failed:500", {
+    status: 500,
+    url: "https://acme.zerossl.com/v2/DV90/keyChange",
+    method: "POST",
+    responseBody: JSON.stringify(problem),
+    problem,
+  }));
+  expect(info.message).toContain("urn:ietf:params:acme:error:serverInternal");
+  expect(info.message).toContain("Not yet implemented");
+  expect(info.response).toContain("Not yet implemented");
 });

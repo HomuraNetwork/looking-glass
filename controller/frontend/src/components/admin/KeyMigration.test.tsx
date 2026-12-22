@@ -50,7 +50,7 @@ it("requires separate consent before registering ZeroSSL and requesting issuance
   expect(api.beginAdminCertificateOrder).toHaveBeenCalledTimes(1);
 });
 
-it("reuses EAB and rotates the account only after the cluster acknowledges", async () => {
+it("migrates signing keys and nodes without running ACME account re-registration", async () => {
   api.listAdminRuntimeSecrets.mockResolvedValue([
     { key: "ACME_ACCOUNT_JWK", configured: true, curve: "P-256" },
     { key: "ACME_EAB_HMAC_KEY", configured: true },
@@ -60,7 +60,7 @@ it("reuses EAB and rotates the account only after the cluster acknowledges", asy
   expect(api.runKeyMigration).not.toHaveBeenCalled();
   await click(checkbox("Reissue now"));
   await click(button("Migrate and deploy"));
-  expect(api.runKeyMigration.mock.calls).toEqual([["cluster", "before"], ["account"]]);
+  expect(api.runKeyMigration.mock.calls).toEqual([["cluster", "before"]]);
   expect(api.registerZeroSSLEAB).not.toHaveBeenCalled();
   expect(api.beginAdminCertificateOrder).toHaveBeenCalledTimes(1);
 });

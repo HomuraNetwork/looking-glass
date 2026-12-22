@@ -3,7 +3,7 @@ import type { AppRuntime } from "./app";
 import { Env } from "./config";
 import { requireAdmin } from "./admin-auth";
 import { deleteNode, getAdminNode, getAdminNodeBySlug, listAdminNodes, NodeUpsert, reorderNodes, upsertNode } from "./db";
-import { workerLog } from "./log";
+import { workerLog, workerWarn } from "./log";
 import { importManagedCertificateBundles, listAdminManagedCertificates, nodeCertificateStates, syncManagedCertificatesToNodes } from "./certificates";
 import { getDNSSettings, saveDNSSettings } from "./dns-settings";
 import { dnsRecordsForNode, nodeDomainsFromBases, type DNSReview } from "./dns";
@@ -32,9 +32,9 @@ import {
   setRuntimeSecret,
 } from "./runtime-secrets";
 import {
-  ACMERequestError, managedCertificateDomains,
+  ACMERequestError, ACMEStepError, describeACMEError, managedCertificateDomains,
   beginManagedCertificateOrder, finalizeManagedCertificateOrder, cancelManagedCertificateOrder, pendingCertificateOrder,
-  withCertificateIssuanceLock, rolloverAccount,
+  withCertificateIssuanceLock, reregisterAccount,
   requestZeroSSLEABCredentials,
 } from "./acme";
 import { isSafePublicLink } from "./safe-url";
@@ -497,10 +497,13 @@ export async function handleAdminKeyMigration(request: Request, env: Env): Promi
   if (body.action === "redeploy") return json(await redeployKeys(env));
   if (body.action === "account") {
     try {
-      const locked = await withCertificateIssuanceLock(env, () => rolloverAccount(env));
+      const locked = await withCertificateIssuanceLock(env, () => reregisterAccount(env));
       return json(locked.ran ? locked.value : { status: "busy" });
-    } catch {
-      return json({ status: "account_retry" });
+    } catch (error) {
+      const info = error instanceof ACMEStepError ? error.info : describeACMEError(error);
+      const step = error instanceof ACMEStepError ? error.step : "account";
+      workerWarn("acme.account_reregister_failed", { step, reason: info.message, status: info.status, url: info.url });
+      return json({ status: "error", step, reason: info.message, error: info });
     }
   }
   return json({ error: "invalid_migration" }, { status: 400 });
@@ -516,9 +519,6 @@ export async function handleAdminRuntimeSecrets(request: Request, env: Env): Pro
   if (!body.key || !isRuntimeSecretKey(body.key)) return json({ error: "invalid_secret_key" }, { status: 400 });
   if (body.reset === true) {
     return json({ error: "secret_reset_disabled" }, { status: 400 });
-  }
-  if (body.key === "ACME_ACCOUNT_JWK" && await env.DB.prepare("SELECT key FROM runtime_secrets WHERE key = ?").bind("_acme_rollover").first()) {
-    return json({ error: "finish_account_rollover_first" }, { status: 409 });
   }
   const current = await runtimeSecretStatus(env.DB, body.key);
   if (current.configured && body.override !== true) return json({ error: "secret_override_required" }, { status: 409 });
@@ -574,8 +574,9 @@ export async function handleAdminCertificates(request: Request, env: Env, runtim
       const result = locked.ran ? locked.value : { status: "skipped", reason: "issuance_in_progress" };
       return json(await withCertificateDebug(env, "reissue", result));
     } catch (error) {
-      const reason = error instanceof Error ? error.message : "certificate_reissue_failed";
-      return json(await withCertificateDebug(env, "reissue", { status: "failed", reason, error: reason }, error), { status: 502 });
+      const info = describeACMEError(error);
+      const reason = info.message || "certificate_reissue_failed";
+      return json(await withCertificateDebug(env, "reissue", { status: "failed", reason, error: info }, error), { status: 502 });
     }
   }
   if (body.action === "begin") {
@@ -586,8 +587,9 @@ export async function handleAdminCertificates(request: Request, env: Env, runtim
       const result = locked.ran ? locked.value : { status: "skipped", reason: "issuance_in_progress" };
       return json(await withCertificateDebug(env, "begin", result));
     } catch (error) {
-      const reason = error instanceof Error ? error.message : "certificate_begin_failed";
-      return json(await withCertificateDebug(env, "begin", { status: "failed", reason, error: reason }, error), { status: 502 });
+      const info = describeACMEError(error);
+      const reason = info.message || "certificate_begin_failed";
+      return json(await withCertificateDebug(env, "begin", { status: "failed", reason, error: info }, error), { status: 502 });
     }
   }
   if (body.action === "finalize") {
@@ -596,8 +598,9 @@ export async function handleAdminCertificates(request: Request, env: Env, runtim
       const result = locked.ran ? locked.value : { status: "skipped", reason: "issuance_in_progress" };
       return json(await withCertificateDebug(env, "finalize", result));
     } catch (error) {
-      const reason = error instanceof Error ? error.message : "certificate_finalize_failed";
-      return json(await withCertificateDebug(env, "finalize", { status: "failed", reason, error: reason }, error), { status: 502 });
+      const info = describeACMEError(error);
+      const reason = info.message || "certificate_finalize_failed";
+      return json(await withCertificateDebug(env, "finalize", { status: "failed", reason, error: info }, error), { status: 502 });
     }
   }
   if (body.action === "cancel") {
@@ -651,9 +654,10 @@ export async function handleAdminCertificates(request: Request, env: Env, runtim
         eab_hmac_secret: await runtimeSecretStatus(env.DB, "ACME_EAB_HMAC_KEY"),
       }));
     } catch (error) {
-      const reason = error instanceof Error ? error.message : "zerossl_eab_registration_failed";
+      const info = describeACMEError(error);
+      const reason = info.message || "zerossl_eab_registration_failed";
       return json(
-        await withCertificateDebug(env, "sync", { status: "failed", reason, error: reason }, error),
+        await withCertificateDebug(env, "sync", { status: "failed", reason, error: info }, error),
         { status: error instanceof ACMERequestError ? 502 : 400 },
       );
     }
