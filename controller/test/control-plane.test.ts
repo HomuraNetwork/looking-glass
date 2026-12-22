@@ -1053,6 +1053,68 @@ describe("minimal control plane", () => {
     expect(JSON.stringify(envelope)).not.toContain("cert_pem");
   });
 
+  it("queues active certificate bundles and notifies matching nodes immediately", async () => {
+    const db = memoryD1();
+    const { headers } = await setupAdmin(db);
+    await db
+      .prepare(
+        `INSERT INTO certificate_bundles (
+          id, domain, version, domains_json, fingerprint_sha256, cert_pem, key_pem, ca_pem,
+          cert_expires_at, created_at, active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      )
+      .bind(
+        "cb_sync",
+        "lgtest-node.example",
+        1,
+        JSON.stringify(["*.lgtest-node.example"]),
+        "aa:bb",
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n",
+        "",
+        Math.floor(Date.now() / 1000) + 86400,
+        1780000000,
+      )
+      .run();
+    const reloads: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const request = input instanceof Request ? input : new Request(input);
+        reloads.push(request.url);
+        if (request.url === "https://testnode01.lgtest-node.example/_lg/control/cert/reload") {
+          return new Response("{}", { status: 200 });
+        }
+        throw new Error(`unexpected fetch: ${request.url}`);
+      }),
+    );
+    try {
+      const response = await worker.fetch(
+        new Request("http://worker.test/api/admin/certificates", {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: JSON.stringify({ action: "sync" }),
+        }),
+        { ...env, DB: db },
+      );
+      expect(response.status).toBe(200);
+      expect(await json<{
+        queued: number; skipped: number; notified: number; confirmed: number; notify_failed: number;
+      }>(response)).toEqual({
+        queued: 1,
+        skipped: 0,
+        notified: 1,
+        confirmed: 0,
+        notify_failed: 0,
+      });
+      expect(reloads).toEqual(["https://testnode01.lgtest-node.example/_lg/control/cert/reload"]);
+      const row = await db.prepare("SELECT status FROM node_certificate_bundles WHERE node_id = ?").bind("testnode01").first<{ status: string }>();
+      expect(row?.status).toBe("pending");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("imports a managed certificate bundle and publishes it to eligible nodes", async () => {
     const db = memoryD1();
     const { headers: adminHeaders } = await setupAdmin(db);
@@ -1296,8 +1358,9 @@ describe("minimal control plane", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        calls.push(`${init?.method || "GET"} ${url}`);
+        const request = input instanceof Request ? input : new Request(input, init);
+        const url = request.url;
+        calls.push(`${request.method} ${url}`);
         if (url === "https://acme.test/directory") {
           return Response.json({ newNonce: "https://acme.test/new-nonce", newAccount: "https://acme.test/new-account", newOrder: "https://acme.test/new-order" });
         }
@@ -1353,6 +1416,9 @@ describe("minimal control plane", () => {
         if (url.includes("api.cloudflare.com/client/v4/zones/zone-id/dns_records")) {
           return Response.json({ success: true, result: [] });
         }
+        if (url === "https://testnode01.lgtest-node.example/_lg/control/cert/reload") {
+          return new Response("{}", { status: 200 });
+        }
         throw new Error(`unexpected fetch: ${url}`);
       }),
     );
@@ -1375,7 +1441,15 @@ describe("minimal control plane", () => {
     expect(calls.filter((call) => call.includes("/challenge/1")).length).toBe(1);
     expect(await finalizeManagedCertificateOrder({ ...env, DB: db })).toMatchObject({ status: "waiting", reason: "order_finalizing" });
     expect(await finalizeManagedCertificateOrder({ ...env, DB: db })).toMatchObject({ status: "waiting", reason: "processing" });
-    expect(await finalizeManagedCertificateOrder({ ...env, DB: db })).toMatchObject({ status: "issued", nodes: 1 });
+    expect(await finalizeManagedCertificateOrder({ ...env, DB: db })).toMatchObject({
+      status: "issued",
+      nodes: 1,
+      queued: 1,
+      notified: 1,
+      confirmed: 0,
+      notify_failed: 0,
+    });
+    expect(calls).toContain("POST https://testnode01.lgtest-node.example/_lg/control/cert/reload");
     expect(finalizations).toBe(1);
     expect(await pendingCertificateOrder({ ...env, DB: db })).toMatchObject({ pending: false });
 
@@ -1412,8 +1486,9 @@ describe("minimal control plane", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        calls.push(`${init?.method || "GET"} ${url}`);
+        const request = input instanceof Request ? input : new Request(input, init);
+        const url = request.url;
+        calls.push(`${request.method} ${url}`);
         if (url === "https://acme.test/directory") {
           return Response.json({ newNonce: "https://acme.test/new-nonce", newAccount: "https://acme.test/new-account", newOrder: "https://acme.test/new-order" });
         }
@@ -3935,6 +4010,32 @@ describe("minimal control plane", () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
+  it("Sync now still notifies the node when configuration is already current", async () => {
+    const db = memoryD1();
+    const { headers } = await setupAdmin(db);
+    await db
+      .prepare("UPDATE nodes SET config_applied_version = ?, last_seen_at = ? WHERE id = ? AND config_version = ?")
+      .bind(1, 1780000000, "testnode01", 1)
+      .run();
+    const send = vi.fn(async (_request: Request) => Response.json({ ok: true }));
+    vi.stubGlobal("fetch", send);
+    try {
+      const response = await worker.fetch(
+        new Request("http://worker.test/api/admin/nodes/sync", {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: JSON.stringify({ internal_id: "testnode01" }),
+        }),
+        { ...env, DB: db },
+      );
+      expect(await response.json()).toEqual({ status: "applied" });
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0][0].url).toBe("https://testnode01.lgtest-node.example/_lg/control/cert/reload");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("checks node public endpoints behind admin auth", async () => {
     const db = memoryD1();
     const { headers: adminHeaders } = await setupAdmin(db);
@@ -4539,6 +4640,13 @@ function memoryD1(options: { seedRuntimeSecrets?: boolean; nodePort?: number } =
                   if (row) {
                     if (values[0]) row.build_id = values[0];
                     if (values[1]) row.version = values[1];
+                    changes = 1;
+                  }
+                } else if (sql.includes("SET config_applied_version = ?")) {
+                  const row = findNode(values[2]);
+                  if (row && Number(row.config_version ?? 1) === Number(values[3])) {
+                    row.config_applied_version = values[0];
+                    row.last_seen_at = values[1];
                     changes = 1;
                   }
                 } else if (sql.includes("AND (agent_public_key IS NULL")) {

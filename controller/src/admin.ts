@@ -11,6 +11,7 @@ export async function signedAgentRequest(db: SqlDatabase | undefined, input: {
   nodeID: string;
   body: string;
   headers?: Record<string, string>;
+  signal?: AbortSignal;
 }): Promise<Request> {
   const timestamp = Math.floor(Date.now() / 1000).toString();
   const nonce = crypto.randomUUID();
@@ -33,6 +34,7 @@ export async function signedAgentRequest(db: SqlDatabase | undefined, input: {
   const init: RequestInit = {
     method: input.method,
     headers,
+    ...(input.signal ? { signal: input.signal } : {}),
   };
   if (input.method !== "GET" && input.method !== "HEAD") init.body = input.body;
   return new Request(input.url, init);

@@ -88,7 +88,12 @@ export function CertificateReissueDialog({ open, domains, onOpenChange, onDone }
       busyRef.current = false;
       if (res.status === "issued") {
         setPhase("issued");
-        onDone(`Issued certificate for ${res.nodes ?? 0} node(s)`);
+        const queued = res.queued ?? res.nodes ?? 0;
+        const confirmed = res.confirmed ?? 0;
+        const parts = [`Issued certificate for ${queued} node(s)`, `${confirmed} confirmed by Agent`];
+        if ((res.notify_failed ?? 0) > 0) parts.push(`${res.notify_failed} reload notification(s) failed`);
+        if (queued > confirmed) parts.push("Queued nodes will retry on the next pull");
+        onDone(parts.join(" · "));
       } else if (res.status === "waiting") {
         setNote("DNS validation is not ready yet. Wait for propagation, then check again.");
         setCountdown(30);

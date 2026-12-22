@@ -4,7 +4,10 @@ import { deleteDNSRecord, upsertDNSRecord } from "./dns";
 import { getDNSSettings, DNSSettings } from "./dns-settings";
 import { getBooleanProjectSetting, getStringProjectSetting } from "./project-settings";
 import { getRuntimeSecret, readRuntimeSecretStrict, setRuntimeSecret, generateRuntimeSecretValue } from "./runtime-secrets";
-import { storeNodeCertificateBundle, activeManagedCertificateBundles, findCertificateBundleForDomain } from "./certificates";
+import {
+  storeNodeCertificateBundle, activeManagedCertificateBundles, findCertificateBundleForDomain,
+  notifyQueuedCertificateNodes, type QueuedCertificateNode,
+} from "./certificates";
 import { acquireTaskLock, releaseTaskLock } from "./task-lock";
 import { FlattenedSign, importJWK } from "jose";
 import type { SqlDatabase } from "./runtime";
@@ -362,7 +365,16 @@ export async function beginManagedCertificateOrder(
 export async function finalizeManagedCertificateOrder(
   env: Env,
   fetcher: typeof fetch = fetch,
-): Promise<{ status: string; reason?: string; domains?: string[]; nodes?: number }> {
+): Promise<{
+  status: string;
+  reason?: string;
+  domains?: string[];
+  nodes?: number;
+  queued?: number;
+  notified?: number;
+  confirmed?: number;
+  notify_failed?: number;
+}> {
   const pre = await acmePreflight(env);
   if ("skip" in pre) return pre.skip;
   const config = pre.config;
@@ -406,18 +418,25 @@ export async function finalizeManagedCertificateOrder(
   }
   const certPEM = await acmePost<string>(client, order.certificate, null, "text");
   const certExpiresAt = certificateExpiryOrFallback(certPEM);
-  let stored = 0;
+  const queued: QueuedCertificateNode[] = [];
   for (const node of await listAdminNodes(db)) {
     try {
-      await storeNodeCertificateBundle(env, node, { certPEM, keyPEM: pending.key_pem, caPEM: "", certExpiresAt, domains: pending.domains });
-      stored += 1;
+      const stored = await storeNodeCertificateBundle(env, node, { certPEM, keyPEM: pending.key_pem, caPEM: "", certExpiresAt, domains: pending.domains });
+      queued.push({ node, node_bundle_id: stored.node_bundle_id });
     } catch (error) {
       if (!(error instanceof Error && error.message === "node_encryption_key_required")) throw error;
     }
   }
   await cleanupOrderDNS(config, pending.challenges);
   await deletePendingOrder(db);
-  return { status: "issued", domains: pending.domains, nodes: stored };
+  const delivery = await notifyQueuedCertificateNodes(env, queued);
+  return {
+    status: "issued",
+    domains: pending.domains,
+    nodes: queued.length,
+    queued: queued.length,
+    ...delivery,
+  };
 }
 
 export async function cancelManagedCertificateOrder(env: Env): Promise<{ status: string }> {

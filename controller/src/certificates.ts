@@ -8,6 +8,7 @@ import { recordNodeEvent } from "./node-events";
 import { bearerToken, validateNodeToken } from "./node-tokens";
 import { getRuntimeJWK } from "./runtime-secrets";
 import { kidFromJWK, signCompact } from "./signing";
+import { triggerNodeSync } from "./node-trigger";
 import type { SqlDatabase } from "./runtime";
 
 interface AdminNodeCertificateRequest {
@@ -361,11 +362,52 @@ export async function listAdminManagedCertificates(db: SqlDatabase): Promise<Adm
   return out;
 }
 
-export async function syncManagedCertificatesToNodes(env: Env): Promise<{ synced: number; skipped: number }> {
+export interface QueuedCertificateNode {
+  node: { internal_id?: string; id: string; domain: string; port?: number };
+  node_bundle_id: string;
+}
+
+export interface CertificateDeliveryCounts {
+  notified: number;
+  confirmed: number;
+  notify_failed: number;
+}
+
+/**
+ * Ask Agents to pull newly queued certificate bundles immediately. A successful
+ * reload request is only a notification; "confirmed" additionally requires the
+ * Agent's certificate acknowledgement to be stored as `synced`.
+ */
+export async function notifyQueuedCertificateNodes(env: Env, items: QueuedCertificateNode[]): Promise<CertificateDeliveryCounts> {
+  const results = await Promise.all(items.map(async (item) => {
+    const delivery = await triggerNodeSync(env, item.node);
+    let confirmed = false;
+    if (delivery.ok && env.DB) {
+      try {
+        const row = await env.DB
+          .prepare("SELECT status FROM node_certificate_bundles WHERE id = ?")
+          .bind(item.node_bundle_id)
+          .first<{ status: string }>();
+        confirmed = row?.status === "synced";
+      } catch {
+        confirmed = false;
+      }
+    }
+    return { notified: delivery.ok, confirmed };
+  }));
+  const notified = results.filter((item) => item.notified).length;
+  return {
+    notified,
+    confirmed: results.filter((item) => item.confirmed).length,
+    notify_failed: results.length - notified,
+  };
+}
+
+export async function syncManagedCertificatesToNodes(env: Env): Promise<{ queued: number; skipped: number; items: QueuedCertificateNode[] }> {
   if (!env.DB) throw new Error("d1_required");
   const bundles = await activeManagedCertificateBundles(env.DB);
   const nodes = await listAdminNodes(env.DB);
-  let synced = 0;
+  const items: QueuedCertificateNode[] = [];
   let skipped = 0;
   for (const node of nodes) {
     const match = findCertificateBundleForDomain(bundles, node.domain);
@@ -379,8 +421,8 @@ export async function syncManagedCertificatesToNodes(env: Env): Promise<{ synced
         skipped += 1;
         continue;
       }
-      await storeCertificateBundleForNode(env, target, match);
-      synced += 1;
+      const stored = await storeCertificateBundleForNode(env, target, match);
+      items.push({ node, node_bundle_id: stored.node_bundle_id });
     } catch (error) {
       if (error instanceof Error && error.message === "node_encryption_key_required") {
         skipped += 1;
@@ -389,7 +431,7 @@ export async function syncManagedCertificatesToNodes(env: Env): Promise<{ synced
       throw error;
     }
   }
-  return { synced, skipped };
+  return { queued: items.length, skipped, items };
 }
 
 export async function syncManagedCertificateToNode(env: Env, nodeID: string): Promise<{ synced: number; skipped: number; reason?: string }> {

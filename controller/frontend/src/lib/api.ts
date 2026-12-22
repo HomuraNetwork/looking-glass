@@ -541,7 +541,14 @@ export async function listAdminCertificates(): Promise<{ certificates: AdminMana
   return (await response.json()) as { certificates: AdminManagedCertificate[]; managed_domains: string[]; pending_order?: PendingCertificateOrder };
 }
 
-export async function syncAdminCertificates(): Promise<{ synced: number; skipped: number; debug?: AdminCertificateDebug }> {
+export async function syncAdminCertificates(): Promise<{
+  queued: number;
+  skipped: number;
+  notified: number;
+  confirmed: number;
+  notify_failed: number;
+  debug?: AdminCertificateDebug;
+}> {
   return adminCertificatePostJSON({ action: "sync" });
 }
 
@@ -549,7 +556,17 @@ export async function beginAdminCertificateOrder(): Promise<{ status: string; re
   return adminCertificatePostJSON({ action: "begin" });
 }
 
-export async function finalizeAdminCertificateOrder(): Promise<{ status: string; reason?: string; domains?: string[]; nodes?: number; debug?: AdminCertificateDebug }> {
+export async function finalizeAdminCertificateOrder(): Promise<{
+  status: string;
+  reason?: string;
+  domains?: string[];
+  nodes?: number;
+  queued?: number;
+  notified?: number;
+  confirmed?: number;
+  notify_failed?: number;
+  debug?: AdminCertificateDebug;
+}> {
   return adminCertificatePostJSON({ action: "finalize" });
 }
 

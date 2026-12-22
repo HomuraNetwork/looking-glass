@@ -230,7 +230,11 @@ export function AdminSystem(props: Props) {
       const result = await syncAdminCertificates();
       setCertificateDebug(result.debug ?? certificateActionDebug("sync", result));
       props.onRefreshCertificates();
-      props.onSaved(`Synced ${result.synced} node certificate bundle(s)${result.skipped ? `, skipped ${result.skipped}` : ""}`);
+      const parts = [`Queued certificate update for ${result.queued} node(s)`, `Agent confirmed ${result.confirmed}`];
+      if (result.notify_failed > 0) parts.push(`${result.notify_failed} reload notification(s) failed`);
+      if (result.skipped > 0) parts.push(`${result.skipped} skipped`);
+      if (result.queued > result.confirmed) parts.push("Pending nodes will retry on the next pull");
+      props.onSaved(parts.join(" · "));
     } catch (error) {
       setCertificateDebug(certificateActionErrorDebug(action, error));
       props.onError(error instanceof Error ? error.message : "certificate action failed");
@@ -257,7 +261,7 @@ export function AdminSystem(props: Props) {
       setCertificateDebug(result.debug ?? certificateActionDebug("import", result));
       setManualCertificate((current) => ({ ...current, certPEM: "", keyPEM: "", caPEM: "" }));
       props.onSaved(result.status === "imported"
-        ? `Imported certificate for ${result.nodes ?? 0} node(s)${result.skipped ? `, skipped ${result.skipped}` : ""}`
+        ? `Queued certificate for ${result.nodes ?? 0} node(s)${result.skipped ? `, skipped ${result.skipped}` : ""}`
         : `Certificate import: ${result.reason ?? result.status}`);
     } catch (error) {
       setCertificateDebug(certificateActionErrorDebug("import", error));
@@ -471,7 +475,7 @@ export function AdminSystem(props: Props) {
           <Card>
             <CardHeader>
               <CardTitle className="text-base">Active bundles</CardTitle>
-              <CardDescription>Current active certificates stored for the project.</CardDescription>
+              <CardDescription>Current active certificates stored for the project. Queued means stored for delivery; confirmed means the Agent acknowledged applying it.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
               {certificates.length === 0 ? (
@@ -485,14 +489,14 @@ export function AdminSystem(props: Props) {
                       <p className="font-mono text-sm font-semibold text-foreground">{certificate.domain}</p>
                       <div className="mt-1 flex flex-wrap gap-1.5">
                         <Badge variant="secondary">v{certificate.version}</Badge>
-                        <Badge variant="outline">{certificate.sync_status}</Badge>
+                        <Badge variant="outline">{certificateSyncStatusLabel(certificate.sync_status)}</Badge>
                         <Badge variant="outline">{certificate.nodes.length} node(s)</Badge>
                       </div>
                     </div>
                     <div className="text-xs text-muted-foreground">
                       <div>Issued {formatTimestamp(certificate.created_at)}</div>
                       <div>Expires {formatTimestamp(certificate.cert_expires_at)}</div>
-                      <div>Last sync {certificate.synced_at ? formatTimestamp(certificate.synced_at) : "pending"}</div>
+                      <div>Agent confirmed {certificate.synced_at ? formatTimestamp(certificate.synced_at) : "not yet"}</div>
                     </div>
                   </div>
 
@@ -508,7 +512,7 @@ export function AdminSystem(props: Props) {
                       <div className="flex flex-wrap gap-2">
                         {certificate.nodes.map((node) => (
                           <Badge key={node.node_id} variant={node.status === "synced" ? "default" : "outline"}>
-                            {node.node_id}:{node.status}
+                            {node.node_id}:{certificateNodeStatusLabel(node.status)}
                           </Badge>
                         ))}
                       </div>
@@ -601,7 +605,7 @@ export function AdminSystem(props: Props) {
         open={certificateAction === "sync"}
         onOpenChange={(open) => { if (!open) setCertificateAction(null); }}
         title="Sync active bundles to nodes"
-        description="Republish the current active certificate bundle to every matching node."
+        description="Queue the current active certificate bundles for matching nodes and ask their Agents to pull immediately. Confirmation appears only after the Agent acknowledges applying the new bundle."
         confirmPhrase="sync"
         confirmLabel="Sync"
         onConfirm={() => void runCertificateAction("sync")}
@@ -1190,6 +1194,19 @@ function CertificateField({ label, value, className, code = false }: {
       </pre>
     </div>
   );
+}
+
+function certificateSyncStatusLabel(status: string): string {
+  if (status === "pending") return "queued";
+  if (status === "synced") return "confirmed";
+  if (status === "not_published") return "not published";
+  return status;
+}
+
+function certificateNodeStatusLabel(status: string): string {
+  if (status === "pending") return "queued";
+  if (status === "synced") return "confirmed";
+  return status;
 }
 
 function formatTimestamp(value: number) {

@@ -28,6 +28,7 @@ export async function triggerNodeSync(
       path: "/_lg/control/cert/reload",
       nodeID,
       body: "",
+      signal: AbortSignal.timeout(10_000),
     });
     const response = await fetchNode({
       domain: node.domain,

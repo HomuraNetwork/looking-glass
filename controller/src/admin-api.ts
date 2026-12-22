@@ -4,7 +4,10 @@ import { Env } from "./config";
 import { requireAdmin } from "./admin-auth";
 import { deleteNode, getAdminNode, getAdminNodeBySlug, listAdminNodes, NodeUpsert, reorderNodes, upsertNode } from "./db";
 import { workerLog, workerWarn } from "./log";
-import { importManagedCertificateBundles, listAdminManagedCertificates, nodeCertificateStates, syncManagedCertificatesToNodes } from "./certificates";
+import {
+  importManagedCertificateBundles, listAdminManagedCertificates, nodeCertificateStates,
+  notifyQueuedCertificateNodes, syncManagedCertificatesToNodes,
+} from "./certificates";
 import { getDNSSettings, saveDNSSettings } from "./dns-settings";
 import { dnsRecordsForNode, nodeDomainsFromBases, type DNSReview } from "./dns";
 import { json, methodNotAllowed, readJSON, RequestError } from "./http";
@@ -320,12 +323,15 @@ export async function handleAdminNodeSync(request: Request, env: Env): Promise<R
   const { internal_id } = await readJSON<{ internal_id?: string }>(request);
   const node = internal_id ? await getAdminNode(env.DB, internal_id) : null;
   if (!node) return json({ error: "node_not_found" }, { status: 404 });
-  if (node.config_applied_version === node.config_version) return json({ status: "applied" });
+  // Always notify: the reload endpoint also pulls pending certificate bundles
+  // even when the configuration revision is already current.
   const delivery = await triggerNodeSync(env, node);
   // A successful HTTP response alone does not confirm the running revision.
   const current = await getAdminNode(env.DB, node.internal_id);
   if (!current) return json({ error: "node_not_found" }, { status: 404 });
-  if (current.config_applied_version === current.config_version) return json({ status: "applied" });
+  if (current.config_applied_version === current.config_version) {
+    return json({ status: delivery.ok ? "applied" : "unreachable" });
+  }
   if (current.config_staged_version === current.config_version) return json({ status: "restart" });
   return json({ status: delivery.ok ? "pending" : "unreachable" });
 }
@@ -607,7 +613,13 @@ export async function handleAdminCertificates(request: Request, env: Env, runtim
     return json(await withCertificateDebug(env, "cancel", await cancelManagedCertificateOrder(env)));
   }
   if (body.action === "sync") {
-    const result = await syncManagedCertificatesToNodes(env);
+    const queued = await syncManagedCertificatesToNodes(env);
+    const delivery = await notifyQueuedCertificateNodes(env, queued.items);
+    const result = {
+      queued: queued.queued,
+      skipped: queued.skipped,
+      ...delivery,
+    };
     return json(await withCertificateDebug(env, "sync", result));
   }
   if (body.action === "zerossl_eab_register") {
