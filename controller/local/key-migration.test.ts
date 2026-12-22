@@ -36,11 +36,13 @@ it("requires every proof, switches one revision and retries only delivery", asyn
       .bind(old, "old-recipient", node.internal_id).run();
   }
   let invalid = true, ack = false, prepares = 0;
-  vi.stubGlobal("fetch", async (req: Request) => {
+  const prepareRedirects: Array<RequestRedirect | undefined> = [];
+  vi.stubGlobal("fetch", async (req: Request, init?: RequestInit) => {
     const url = new URL(req.url);
     const id = ids.get(url.hostname)!;
     if (url.pathname === "/_lg/control/keys/prepare") {
       prepares++;
+      prepareRedirects.push(init?.redirect);
       const { challenge } = await req.json() as { challenge: string };
       const offer = await publicOffer(db, id, challenge);
       expect(offer?.keys).toHaveLength(3);
@@ -67,6 +69,8 @@ it("requires every proof, switches one revision and retries only delivery", asyn
   expect(await redeployKeys({ DB: db })).toMatchObject({ status: "applied" });
   expect(await migrateKeys({ DB: db }, (await migrationPlan(db)).digest)).toEqual({ status: "current" });
   expect(prepares).toBe(4);
+  expect(prepareRedirects.length).toBeGreaterThan(0);
+  expect(prepareRedirects.every((redirect) => redirect === "error")).toBe(true);
   expect(await db.prepare("SELECT DISTINCT config_version FROM nodes").all().then(r => r.results)).toEqual([{ config_version: 2 }]);
 });
 
