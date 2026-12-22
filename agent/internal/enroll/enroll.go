@@ -235,6 +235,33 @@ func (c *Client) PullConfig(ctx context.Context) (config.SignedBundle, error) {
 	return out, nil
 }
 
+// ReportConfig distinguishes a staged bundle from the revision in service.
+func (c *Client) ReportConfig(ctx context.Context, version int64, applied bool) error {
+	kind := "config_staged"
+	if applied {
+		kind = "config_applied"
+	}
+	data, err := json.Marshal(map[string]any{"type": kind, "version": version})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.Controller+"/_lg/control/sync?node="+url.QueryEscape(c.cfg.NodeID), bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.cfg.NodeToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("config status: %s", resp.Status)
+	}
+	return nil
+}
+
 func (c *Client) PullCertBundle(ctx context.Context) (config.CertificateBundle, error) {
 	if c.cfg.Controller == "" || c.cfg.NodeToken == "" || c.cfg.NodeID == "" {
 		return config.CertificateBundle{}, fmt.Errorf("controller, node token, and node id are required")
@@ -314,12 +341,28 @@ func (c *Client) decodeCertificateBundle(body []byte) (config.CertificateBundle,
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		return config.CertificateBundle{}, fmt.Errorf("certificate bundle is not an encrypted envelope: %w", err)
 	}
-	if envelope.Alg != "ECDH-P256+A256GCM" {
+	var curve ecdh.Curve
+	switch envelope.Alg {
+	case "ECDH-P384+A256GCM":
+		curve = ecdh.P384()
+	case "ECDH-P256+A256GCM":
+		curve = ecdh.P256()
+	default:
 		return config.CertificateBundle{}, fmt.Errorf("unsupported certificate envelope: %s", envelope.Alg)
 	}
 	identity, err := loadOrCreateIdentity(c.cfg.DataDir)
 	if err != nil {
 		return config.CertificateBundle{}, err
+	}
+	if curve == ecdh.P384() && len(identity.EncryptionPrivateKey) == base64.RawURLEncoding.EncodedLen(32) {
+		// Only use a pair previously prepared by an authenticated migration.
+		raw, err := os.ReadFile(filepath.Join(c.cfg.DataDir, "p384", "agent-identity.json"))
+		if err != nil {
+			return config.CertificateBundle{}, err
+		}
+		if err = json.Unmarshal(raw, &identity); err != nil {
+			return config.CertificateBundle{}, err
+		}
 	}
 	privateBytes, err := base64.RawURLEncoding.DecodeString(identity.EncryptionPrivateKey)
 	if err != nil {
@@ -337,11 +380,11 @@ func (c *Client) decodeCertificateBundle(body []byte) (config.CertificateBundle,
 	if err != nil {
 		return config.CertificateBundle{}, err
 	}
-	priv, err := ecdh.P256().NewPrivateKey(privateBytes)
+	priv, err := curve.NewPrivateKey(privateBytes)
 	if err != nil {
 		return config.CertificateBundle{}, err
 	}
-	ephemeral, err := ecdh.P256().NewPublicKey(ephemeralBytes)
+	ephemeral, err := curve.NewPublicKey(ephemeralBytes)
 	if err != nil {
 		return config.CertificateBundle{}, err
 	}
@@ -357,6 +400,9 @@ func (c *Client) decodeCertificateBundle(body []byte) (config.CertificateBundle,
 	aead, err := cipher.NewGCM(block)
 	if err != nil {
 		return config.CertificateBundle{}, err
+	}
+	if len(iv) != aead.NonceSize() {
+		return config.CertificateBundle{}, fmt.Errorf("invalid certificate nonce size")
 	}
 	plaintext, err := aead.Open(nil, iv, ciphertext, nil)
 	if err != nil {

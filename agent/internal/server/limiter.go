@@ -59,6 +59,12 @@ func newIPJobLimiter(limit int) *ipJobLimiter {
 	return &ipJobLimiter{limit: limit, active: make(map[string]int)}
 }
 
+func (l *ipJobLimiter) setLimit(n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.limit = n
+}
+
 // acquire registers a running job for ip. It returns ok=false when the IP
 // is already at its concurrency limit; otherwise the returned release func
 // must be called (via defer, so it also runs on timeout/panic) when the

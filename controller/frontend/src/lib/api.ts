@@ -79,6 +79,7 @@ export interface AdminNode extends PublicNode {
   config_version: number;
   /** Config version the agent last confirmed serving; compare with config_version. */
   config_applied_version?: number;
+  config_staged_version?: number;
   /** Build timestamp the agent last reported (its own build identity). */
   build_id?: string | null;
   /** True when the node's reported build predates the distributed one. */
@@ -188,6 +189,7 @@ export interface AdminDNSSettings {
 }
 
 export interface AdminRuntimeSecret {
+  curve?: "Ed25519" | "P-256" | "P-384";
   key: string;
   label: string;
   configured: boolean;
@@ -367,7 +369,7 @@ export interface PublicConfig {
     twitter_image_url: string | null;
   };
   challenge: {
-    provider: "turnstile";
+    provider: "turnstile" | "hcaptcha" | "recaptcha";
     site_key: string;
     required: boolean;
   };
@@ -501,6 +503,10 @@ export async function reorderAdminNodes(order: string[]): Promise<AdminNode[]> {
   return body.nodes;
 }
 
+export function syncAdminNode(internal_id: string) {
+  return adminPostJSON<{ status: "applied" | "restart" | "pending" | "unreachable" }>("/api/admin/nodes/sync", { internal_id });
+}
+
 export async function checkAdminNode(id: string): Promise<AdminNodeCheck> {
   return adminPostJSON<AdminNodeCheck>("/api/admin/nodes/check", { id });
 }
@@ -555,7 +561,7 @@ export async function importAdminCertificate(input: AdminCertificateImportInput)
   return adminCertificatePostJSON({ action: "import", ...input });
 }
 
-export async function registerZeroSSLEAB(email: string): Promise<{
+export async function registerZeroSSLEAB(email: string, onlyIfMissing = false): Promise<{
   status: string;
   provider: string;
   email: string;
@@ -567,7 +573,7 @@ export async function registerZeroSSLEAB(email: string): Promise<{
   eab_hmac_secret: AdminRuntimeSecret;
   debug?: AdminCertificateDebug;
 }> {
-  return adminCertificatePostJSON({ action: "zerossl_eab_register", email });
+  return adminCertificatePostJSON({ action: "zerossl_eab_register", email, onlyIfMissing });
 }
 
 export async function getAdminDNSSettings(): Promise<AdminDNSSettings | null> {
@@ -625,8 +631,14 @@ export async function upsertAdminNodeDNS(input: AdminDNSRequest, approved?: Admi
   return adminPostJSON("/api/admin/nodes/dns", { ...input, approved });
 }
 
-export async function requestDownloadToken(node: string, turnstileToken: string, size?: string): Promise<TokenResponse> {
-  return postJSON<TokenResponse>("/api/token/download", buildDownloadTokenPayload(node, turnstileToken, size));
+type ChallengeProvider = PublicConfig["challenge"]["provider"];
+function challengeFields(token?: string, provider: ChallengeProvider = "turnstile") {
+  // Keep Turnstile compatible with older Controllers during upgrades.
+  return provider === "turnstile" ? { turnstile_token: token } : { challenge_token: token };
+}
+
+export async function requestDownloadToken(node: string, token: string, size?: string, provider?: ChallengeProvider): Promise<TokenResponse> {
+  return postJSON<TokenResponse>("/api/token/download", buildDownloadTokenPayload(node, token, size, provider));
 }
 
 export async function extendDownloadToken(node: string, linkID: string, token: string): Promise<TokenResponse> {
@@ -640,6 +652,7 @@ export async function requestIperfSession(input: {
   duration: number;
   parallel: number;
   turnstileToken: string;
+  provider?: ChallengeProvider;
 }): Promise<{ session_id: string; host: string; port: number; command: string; expires_at: number; max_runs: number; mode?: "tcp" | "udp"; reverse?: boolean }> {
   return postJSON("/api/iperf/session", buildIperfSessionPayload(input));
 }
@@ -648,10 +661,10 @@ export async function closeIperfSession(node: string, sessionID: string): Promis
   return postJSON("/api/iperf/session/close", { node, session_id: sessionID });
 }
 
-export function buildDownloadTokenPayload(node: string, turnstileToken: string, size?: string) {
+export function buildDownloadTokenPayload(node: string, token: string, size?: string, provider?: ChallengeProvider) {
   return {
     node,
-    turnstile_token: turnstileToken,
+    ...challengeFields(token, provider),
     ...(size ? { size } : {}),
   };
 }
@@ -709,6 +722,7 @@ export function buildIperfSessionPayload(input: {
   duration: number;
   parallel: number;
   turnstileToken: string;
+  provider?: ChallengeProvider;
 }) {
   return {
     node: input.node,
@@ -717,7 +731,7 @@ export function buildIperfSessionPayload(input: {
     duration: input.duration,
     parallel: input.parallel,
     direction: input.reverse ? "reverse" : "download",
-    turnstile_token: input.turnstileToken,
+    ...challengeFields(input.turnstileToken, input.provider),
   };
 }
 
@@ -737,14 +751,14 @@ export interface LiveSessionResponse {
   domain: string;
 }
 
-export async function requestLiveSession(node: string, turnstileToken?: string): Promise<LiveSessionResponse> {
-  return postJSON<LiveSessionResponse>("/api/jobs/live-session", buildLiveSessionPayload(node, turnstileToken));
+export async function requestLiveSession(node: string, token?: string, provider?: ChallengeProvider): Promise<LiveSessionResponse> {
+  return postJSON<LiveSessionResponse>("/api/jobs/live-session", buildLiveSessionPayload(node, token, provider));
 }
 
-export function buildLiveSessionPayload(node: string, turnstileToken?: string) {
+export function buildLiveSessionPayload(node: string, token?: string, provider?: ChallengeProvider) {
   return {
     node,
-    turnstile_token: turnstileToken,
+    ...challengeFields(token, provider),
   };
 }
 
@@ -891,4 +905,27 @@ export async function fetchClientTraceInfo(): Promise<ClientTraceInfo> {
     colo: data.colo || "",
     loc: data.loc || "",
   };
+}
+
+export interface MigrationPlan {
+  accountPending: boolean;
+  digest: string;
+  keys: string[];
+  nodes: { name: string; legacy: boolean; pending: boolean }[];
+}
+
+export async function reviewKeyMigration(): Promise<MigrationPlan> {
+  const response = await fetchWithTimeout("/api/admin/key-migration", { credentials: "same-origin" });
+  if (!response.ok) throw adminApiError(await responseError(response, "Unable to check node and signing keys"));
+  return response.json();
+}
+
+export async function runKeyMigration(action: "cluster" | "account" | "redeploy", digest?: string):
+    Promise<{ status: string; pending?: string[] }> {
+  const response = await fetch("/api/admin/key-migration", {
+    method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action, digest, confirm: "MIGRATE_P384" }), signal: AbortSignal.timeout(120_000),
+  });
+  if (!response.ok) throw adminApiError(await responseError(response, "Review the current state before retrying"));
+  return response.json();
 }

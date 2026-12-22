@@ -501,12 +501,18 @@ describe("minimal control plane", () => {
     expect(await verifySignedConfigBundle(body.config, TEST_CONFIG_SIGN_JWK)).toBe(true);
   });
 
-  it("verifies the actual Worker bundle with the real Go verifier", async () => {
+  it.each(["legacy", "ES384"])("verifies the %s Worker bundle with the real Go verifier", async (mode) => {
     const db = memoryD1();
     await db.prepare(`INSERT INTO nodes (id, domain, display_name, display_label, profile_id, enabled, hidden, maintenance, config_version, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind("cross-lang", "cross-lang.example", "Cross", "TEST", "default", 1, 0, 0, 7, 1780000000, 1780000000).run();
     await insertNodeProfile(db, "default", { ...defaultProfileConfig, limits: { ...defaultProfileConfig.limits, download_max_requests_per_token: 17, download_max_bytes_multiplier: 9, guard_private_ip: false } });
     await seedControlPlaneSecrets(db);
+    if (mode === "ES384") {
+      const { generateRuntimeSecretValue } = await import("../src/runtime-secrets");
+      for (const key of ["LG_TOKEN_SIGN_JWK", "LG_CONFIG_SIGN_JWK", "LG_ADMIN_SIGN_JWK"] as const) {
+        await insertRuntimeSecret(db, key, await generateRuntimeSecretValue(key));
+      }
+    }
     const bundles = [];
     for (const guard of [undefined, true, false]) {
       const limits = { ...defaultProfileConfig.limits, download_max_requests_per_token: 17, download_max_bytes_multiplier: 9 } as Record<string, unknown>;
@@ -516,6 +522,7 @@ describe("minimal control plane", () => {
       expect(bundle.limits).toMatchObject({ download_max_requests_per_token: 17, download_max_bytes_multiplier: 9 });
       if (guard === undefined) expect(bundle.limits).not.toHaveProperty("guard_private_ip");
       else expect(bundle.limits).toHaveProperty("guard_private_ip", guard);
+      expect(bundle.keyset).toMatchObject(Array(3).fill({ alg: mode === "legacy" ? "Ed25519" : "ES384" }));
       bundles.push(bundle);
     }
     const dir = mkdtempSync(join(tmpdir(), "lg-cross-lang-"));
@@ -1331,6 +1338,12 @@ describe("minimal control plane", () => {
           );
         }
         if (url === "https://acme.test/finalize/1") {
+          const csr = Buffer.from(String(jwsPayload(init?.body).csr), "base64url");
+          const parsed = execFileSync("openssl", ["req", "-inform", "DER", "-noout", "-verify", "-text"], {
+            input: csr, encoding: "utf8", stdio: "pipe",
+          });
+          expect(parsed).toContain("secp384r1");
+          expect(parsed).toContain("ecdsa-with-SHA384");
           finalizations += 1;
           return Response.json({ status: "processing" }, { headers: { "replay-nonce": "nonce-finalize" } });
         }
@@ -1353,7 +1366,7 @@ describe("minimal control plane", () => {
     expect(payload.externalAccountBinding).toBeTruthy();
     const eab = payload.externalAccountBinding as { protected: string; payload: string; signature: string };
     expect(jwsProtected(eab.protected)).toMatchObject({ alg: "HS256", kid: "kid-test", url: "https://acme.test/new-account" });
-    expect(jwsPayloadPart(eab.payload)).toMatchObject({ kty: "EC", crv: "P-256", x: expect.any(String), y: expect.any(String) });
+    expect(jwsPayloadPart(eab.payload)).toMatchObject({ kty: "EC", crv: "P-384", x: expect.any(String), y: expect.any(String) });
     expect(eab.signature).toEqual(expect.any(String));
 
     const { finalizeManagedCertificateOrder, pendingCertificateOrder } = await import("../src/acme");
@@ -1564,6 +1577,15 @@ describe("minimal control plane", () => {
       expect(await getProjectSetting(db, "ACME_EAB_KEY_ID")).toBe("kid-zero");
       expect(await getProjectSetting(db, "ACME_EAB_ALG")).toBe("HS256");
       expect(await getRuntimeSecretValue(db, "ACME_EAB_HMAC_KEY")).toBe("hmac-zero");
+      const repeated = await worker.fetch(
+        new Request("http://worker.test/api/admin/certificates", {
+          method: "POST",
+          headers: { "content-type": "application/json", ...adminHeaders },
+          body: JSON.stringify({ action: "zerossl_eab_register", email: "admin@example.net", onlyIfMissing: true }),
+        }), { ...env, DB: db },
+      );
+      expect(repeated.status).toBe(409);
+      expect(fetch).toHaveBeenCalledTimes(1);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -3869,6 +3891,41 @@ describe("minimal control plane", () => {
     expect(body.nodes[0]).toMatchObject({ id: "testnode01", enabled: true, hidden: false, config_version: 1 });
   });
 
+  it("requires both keys before switching challenge providers", async () => {
+    const db = memoryD1();
+    const { headers } = await setupAdmin(db);
+    const change = () => worker.fetch(new Request("http://worker.test/api/admin/project-settings", {
+      method: "POST", headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify({ key: "CHALLENGE_PROVIDER", value: "hcaptcha" }),
+    }), { ...env, DB: db });
+    await insertProjectSetting(db, "HCAPTCHA_SITE_KEY", "site");
+    expect((await change()).status).toBe(409);
+    await insertRuntimeSecret(db, "HCAPTCHA_SECRET_KEY", "secret");
+    expect((await change()).status).toBe(200);
+    const denied = await worker.fetch(new Request("http://worker.test/api/iperf/session", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ node: "testnode01", mode: "tcp" }),
+    }), { ...env, DB: db });
+    expect(await denied.json()).toMatchObject({ error: "hcaptcha_required", provider: "hcaptcha" });
+  });
+
+  it("manual sync needs admin auth and waits for an actual revision report", async () => {
+    const db = memoryD1();
+    const { headers } = await setupAdmin(db);
+    const sync = (auth: Record<string,string>) => worker.fetch(new Request("http://worker.test/api/admin/nodes/sync", {
+      method: "POST", headers: { "content-type": "application/json", ...auth },
+      body: JSON.stringify({ internal_id: "testnode01", domain: "ignored.example.org" }),
+    }), { ...env, DB: db });
+    const send = vi.fn(async (_request: Request) => Response.json({ ok: true }));
+    vi.stubGlobal("fetch", send);
+    try {
+      expect((await sync({})).status).toBe(401);
+      expect(send).not.toHaveBeenCalled();
+      expect(await (await sync(headers)).json()).toEqual({ status: "pending" });
+      expect(send.mock.calls[0][0].url).toBe("https://testnode01.lgtest-node.example/_lg/control/cert/reload");
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("checks node public endpoints behind admin auth", async () => {
     const db = memoryD1();
     const { headers: adminHeaders } = await setupAdmin(db);
@@ -4505,7 +4562,7 @@ function memoryD1(options: { seedRuntimeSecrets?: boolean; nodePort?: number } =
                     changes = 1;
                   }
                 } else if (sql.includes("SET slug = ?")) {
-                  const row = findNode(values[21]);
+                  const row = findNode(values[values.length - 1]);
                   if (row) {
                     row.slug = values[0];
                     row.domain = values[1];

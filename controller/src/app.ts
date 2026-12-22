@@ -4,7 +4,7 @@ import { nudgeExpiringCertificateNodes } from "./cert-renewal";
 import { availabilityProbeEnabled, probeNodeAvailability, sweepStaleNodes } from "./availability";
 import { handleAgentArtifact, handleAgentDownload, handleAgentUpdate } from "./agent-download";
 import { handleDepsRequest } from "./deps-download";
-import { handleAdminCertificates, handleAdminDNSSettings, handleAdminNodeCheck, handleAdminNodeDNS, handleAdminNodeEvents, handleAdminNodeInitToken, handleAdminNodeReorder, handleAdminNodes, handleAdminProjectSettings, handleAdminRuntimeSecrets } from "./admin-api";
+import { handleAdminKeyMigration, handleAdminCertificates, handleAdminDNSSettings, handleAdminNodeCheck, handleAdminNodeSync, handleAdminNodeDNS, handleAdminNodeEvents, handleAdminNodeInitToken, handleAdminNodeReorder, handleAdminNodes, handleAdminProjectSettings, handleAdminRuntimeSecrets } from "./admin-api";
 import { databaseReady, dbInitRequiredResponse, handleAdminDatabaseInit, inspectDatabase } from "./db-bootstrap";
 import {
   handleAdminLogin,
@@ -29,8 +29,8 @@ import { expireOpenIperfSessions } from "./audit";
 import { retryPendingNodeDNS } from "./node-ip";
 import { runRetentionCleanup } from "./retention";
 import { handleNodeControlConfig, handleNodeControlKeyset, handleNodeControlSync } from "./node-control";
-import { getPublicBrandingConfig, getStringProjectSetting, type PublicBrandingConfig } from "./project-settings";
-import { getRuntimeSecret } from "./runtime-secrets";
+import { getPublicBrandingConfig, type PublicBrandingConfig } from "./project-settings";
+import { publicChallenge } from "./challenge";
 import { handleJobToken, handleDownloadToken, handleDownloadTokenExtend, handleLiveSession } from "./tokens";
 import { themeStyleTag } from "./theme";
 import type { HTMLTransform, SocketRuntime, TcpRuntime } from "./runtime";
@@ -145,19 +145,14 @@ export async function buildPublicConfig(env: Env) {
   if (!databaseReady(await inspectDatabase(env.DB))) {
     return FALLBACK_PUBLIC_CONFIG;
   }
-  const [branding, turnstileSecret, turnstileSiteKey, streams] = await Promise.all([
+  const [branding, challenge, streams] = await Promise.all([
     getPublicBrandingConfig(env.DB),
-    getRuntimeSecret(env.DB, "TURNSTILE_SECRET_KEY"),
-    getStringProjectSetting(env.DB, "TURNSTILE_SITE_KEY"),
+    publicChallenge(env.DB),
     liveJobDebugEnabled(env.DB),
   ]);
   return {
     branding,
-    challenge: {
-      provider: "turnstile" as const,
-      site_key: turnstileSiteKey || "",
-      required: Boolean(turnstileSecret),
-    },
+    challenge,
     debug: { streams },
   };
 }
@@ -434,6 +429,9 @@ export async function handleRequest(request: Request, env: Env, runtime: AppRunt
       workerLog("request.complete", { request_id: requestID, method: request.method, url: request.url, status: response.status, duration_ms: Date.now() - startedAt });
       return response;
     }
+    if (url.pathname === "/api/admin/nodes/sync") {
+      return request.method !== "POST" ? methodNotAllowed() : await handleAdminNodeSync(request, env);
+    }
     if (url.pathname === "/api/admin/nodes/check") {
       response = request.method !== "POST" ? methodNotAllowed() : await handleAdminNodeCheck(request, env);
       workerLog("request.complete", { request_id: requestID, method: request.method, url: request.url, status: response.status, duration_ms: Date.now() - startedAt });
@@ -448,6 +446,9 @@ export async function handleRequest(request: Request, env: Env, runtime: AppRunt
       response = await handleAdminDNSSettings(request, env);
       workerLog("request.complete", { request_id: requestID, method: request.method, url: request.url, status: response.status, duration_ms: Date.now() - startedAt });
       return response;
+    }
+    if (url.pathname === "/api/admin/key-migration") {
+      return await handleAdminKeyMigration(request, env);
     }
     if (url.pathname === "/api/admin/runtime-secrets") {
       response = await handleAdminRuntimeSecrets(request, env);

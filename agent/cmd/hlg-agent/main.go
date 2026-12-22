@@ -4,11 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -22,6 +21,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"reflect"
 	goruntime "runtime"
 	"strconv"
 	"strings"
@@ -43,6 +43,7 @@ import (
 	"hlg/internal/probe"
 	"hlg/internal/runtime"
 	"hlg/internal/server"
+	"hlg/internal/signing"
 	"hlg/internal/token"
 )
 
@@ -606,26 +607,37 @@ func main() {
 	if len(adminKeys) == 0 {
 		logging.Fatalf("signed config bundle missing admin_verify key")
 	}
+	ks, err := keyset.New(bundle.Keyset)
+	if err != nil {
+		logging.Fatalf("%v", err)
+	}
 	syncRunner := newSyncRunner(cfg, bundle, store, publicIPs)
+	syncRunner.keys = ks
 	admin := server.NewAdminVerifier(server.AdminVerifierConfig{
 		NodeID:     cfg.NodeID,
-		PublicKeys: adminKeys,
+		Keyset:     ks,
 		NonceCache: token.NewNonceCache(token.DefaultNonceCacheCapacity, token.DefaultNonceCacheTTL),
 	})
-	iperfManager := iperf.NewManager(iperf.Config{
-		Host:        cfg.Domain,
-		PortMin:     cfg.Limits.IperfPortMin,
-		PortMax:     cfg.Limits.IperfPortMax,
-		TTL:         time.Duration(cfg.Limits.IperfTTLSeconds) * time.Second,
-		ActiveLimit: cfg.Limits.IperfActiveSessions,
-		MaxDuration: cfg.Limits.IperfMaxDuration,
-		MaxParallel: cfg.Limits.IperfMaxParallel,
-		MaxRuns:     cfg.Limits.IperfMaxRuns,
-		RunBudget:   cfg.Limits.IperfRunBudget,
-		DebugOutput: cfg.IperfDebugOutput,
-		IperfPath:   deps.UsablePath(cfg.Tools, "iperf3"),
-	})
+	iperfSettings := func(cfg config.Config) iperf.Config {
+		return iperf.Config{
+			Disabled:    !cfg.Features["iperf3"],
+			Host:        cfg.Domain,
+			PortMin:     cfg.Limits.IperfPortMin,
+			PortMax:     cfg.Limits.IperfPortMax,
+			TTL:         time.Duration(cfg.Limits.IperfTTLSeconds) * time.Second,
+			ActiveLimit: cfg.Limits.IperfActiveSessions,
+			MaxDuration: cfg.Limits.IperfMaxDuration,
+			MaxParallel: cfg.Limits.IperfMaxParallel,
+			MaxRuns:     cfg.Limits.IperfMaxRuns,
+			RunBudget:   cfg.Limits.IperfRunBudget,
+			DebugOutput: cfg.IperfDebugOutput,
+			IperfPath:   deps.UsablePath(cfg.Tools, "iperf3"),
+		}
+	}
+	iperfManager := iperf.NewManager(iperfSettings(cfg))
 	handler := server.NewControlHandler(server.ControlOptions{
+		PrepareKeys:   syncRunner.prepareKeys,
+		RunningBundle: syncRunner.runningBundle,
 		Iperf:         iperfManager,
 		Admin:         admin,
 		Bundle:        bundle,
@@ -634,44 +646,62 @@ func main() {
 			return syncRunner.run(reloadCtx)
 		},
 	})
-	ks, err := keyset.New(bundle.Keyset)
-	if err != nil {
-		logging.Fatalf("%v", err)
-	}
-	verifier := token.NewVerifier(token.VerifierConfig{
-		NodeID:               cfg.NodeID,
-		Keyset:               ks,
-		AllowedDownloadSizes: cfg.Limits.AllowedDownloadSizes,
-		AllowedTools:         []string{"ping", "mtr", "traceroute", "nexttrace"},
-		IPv4Prefix:           cfg.Limits.TokenIPv4Prefix,
-		IPv6Prefix:           cfg.Limits.TokenIPv6Prefix,
-		NonceCache:           token.NewNonceCache(token.DefaultNonceCacheCapacity, token.DefaultNonceCacheTTL),
-	})
-	public := server.NewPublicHandler(server.PublicOptions{
-		NodeID:              cfg.NodeID,
-		Domain:              cfg.Domain,
-		Features:            enabledFeatures(cfg.Features),
-		HasIPv4:             cfg.PublicIPv4 != "",
-		HasIPv6:             cfg.PublicIPv6 != "",
-		PublicIPv4:          cfg.PublicIPv4,
-		PublicIPv6:          cfg.PublicIPv6,
-		PublicIPv4Provider:  publicIPs.IPv4,
-		PublicIPv6Provider:  publicIPs.IPv6,
-		Verifier:            verifier,
-		DownloadReporter:    newDownloadReporter(cfg.Controller, cfg.NodeToken, cfg.NodeID),
-		AllowedOrigin:       cfg.FrontendOrigin,
-		DownloadConcurrency: cfg.Limits.DownloadConcurrency,
-		DownloadBudget: download.NewBudget(download.BudgetLimits{
+	nonces := token.NewNonceCache(token.DefaultNonceCacheCapacity, token.DefaultNonceCacheTTL)
+	budgetSettings := func(cfg config.Config) download.BudgetLimits {
+		return download.BudgetLimits{
 			Window:              downloadTokenWindow,
 			MaxRequestsPerToken: cfg.Limits.DownloadMaxRequestsPerToken,
 			MaxBytesMultiplier:  int64(cfg.Limits.DownloadMaxBytesMultiplier),
-		}),
-		JobConcurrencyPerIP: cfg.Limits.JobConcurrencyPerIP,
-		JobTimeoutSec:       cfg.Limits.JobTimeoutSec,
-		JobMaxOutputBytes:   int64(cfg.Limits.JobMaxOutputBytes),
-		GuardPrivateIP:      cfg.Limits.GuardPrivateIP,
-		JobTools:            cfg.Tools,
-	})
+		}
+	}
+	budget := download.NewBudget(budgetSettings(cfg))
+	publicSettings := func(cfg config.Config) server.PublicOptions {
+		var tools []string
+		for _, tool := range []string{"ping", "mtr", "traceroute", "nexttrace"} {
+			if cfg.Features[tool] {
+				tools = append(tools, tool)
+			}
+		}
+		verifier := token.NewVerifier(token.VerifierConfig{
+			NodeID:               cfg.NodeID,
+			Keyset:               ks,
+			AllowedDownloadSizes: cfg.Limits.AllowedDownloadSizes,
+			AllowedTools:         tools,
+			IPv4Prefix:           cfg.Limits.TokenIPv4Prefix,
+			IPv6Prefix:           cfg.Limits.TokenIPv6Prefix,
+			NonceCache:           nonces,
+		})
+		return server.PublicOptions{
+			NodeID:              cfg.NodeID,
+			Domain:              cfg.Domain,
+			Features:            enabledFeatures(cfg.Features),
+			HasIPv4:             cfg.PublicIPv4 != "",
+			HasIPv6:             cfg.PublicIPv6 != "",
+			PublicIPv4:          cfg.PublicIPv4,
+			PublicIPv6:          cfg.PublicIPv6,
+			PublicIPv4Provider:  publicIPs.IPv4,
+			PublicIPv6Provider:  publicIPs.IPv6,
+			Verifier:            verifier,
+			DownloadReporter:    newDownloadReporter(cfg.Controller, cfg.NodeToken, cfg.NodeID),
+			AllowedOrigin:       cfg.FrontendOrigin,
+			DownloadConcurrency: cfg.Limits.DownloadConcurrency,
+			DownloadBudget:      budget,
+			JobConcurrencyPerIP: cfg.Limits.JobConcurrencyPerIP,
+			JobTimeoutSec:       cfg.Limits.JobTimeoutSec,
+			JobMaxOutputBytes:   int64(cfg.Limits.JobMaxOutputBytes),
+			GuardPrivateIP:      cfg.Limits.GuardPrivateIP,
+			JobTools:            cfg.Tools,
+		}
+	}
+	public, reloadPublic := server.NewReloadablePublicHandler(publicSettings(cfg))
+	syncRunner.loadSettings = func(next *config.SignedBundle) (config.Config, error) {
+		return config.Load(config.LoadOptions{File: configFile, Flags: flagValues, Bundle: next})
+	}
+	syncRunner.publish = func(next config.Config) {
+		budget.SetLimits(budgetSettings(next))
+		iperfManager.Reload(iperfSettings(next))
+		reloadPublic(publicSettings(next))
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/_lg/control/", handler)
 	mux.Handle("/", public)
@@ -694,9 +724,6 @@ func main() {
 	}
 	certPath := filepath.Join(cfg.DataDir, certstore.CertFile)
 	keyPath := filepath.Join(cfg.DataDir, certstore.KeyFile)
-	if cfg.Controller != "" && cfg.NodeToken != "" {
-		go startControllerSync(context.Background(), syncRunner)
-	}
 	srv := &http.Server{
 		Addr:              cfg.Bind,
 		Handler:           mux,
@@ -708,7 +735,14 @@ func main() {
 			GetCertificate: dynamicCertificate(certPath, keyPath),
 		},
 	}
-	logging.Fatalf("%v", srv.ListenAndServeTLS("", ""))
+	listener, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		logging.Fatalf("listen: %v", err)
+	}
+	if cfg.Controller != "" && cfg.NodeToken != "" {
+		go startControllerSync(context.Background(), syncRunner, cfg)
+	}
+	logging.Fatalf("%v", srv.ServeTLS(listener, "", ""))
 }
 
 type controllerDownloadReporter struct {
@@ -757,18 +791,18 @@ func (r controllerDownloadReporter) ReportDownload(ctx context.Context, report s
 	return nil
 }
 
-func adminKeysFromBundle(bundle *config.SignedBundle) map[string]ed25519.PublicKey {
-	keys := map[string]ed25519.PublicKey{}
+func adminKeysFromBundle(bundle *config.SignedBundle) map[string]crypto.PublicKey {
+	keys := map[string]crypto.PublicKey{}
 	if bundle == nil {
 		return keys
 	}
 	for _, item := range bundle.Keyset {
-		if item.Use != "admin_verify" || item.Alg != "Ed25519" {
+		if item.Use != "admin_verify" {
 			continue
 		}
-		raw, err := base64.RawURLEncoding.DecodeString(item.PublicKey)
-		if err == nil && len(raw) == ed25519.PublicKeySize {
-			keys[item.KID] = ed25519.PublicKey(raw)
+		key, err := signing.ParsePublicKey(item.Alg, item.PublicKey)
+		if err == nil {
+			keys[item.KID] = key
 		}
 	}
 	return keys
@@ -893,6 +927,9 @@ func syncInterval(cfg config.Config, store certstore.Store) time.Duration {
 // syncRunner owns the controller-sync state so both the periodic loop and
 // controller-triggered reload requests can drive it.
 type syncRunner struct {
+	loadSettings func(*config.SignedBundle) (config.Config, error)
+	publish      func(config.Config)
+	keys         *keyset.Keyset
 	mu           sync.Mutex
 	cfg          config.Config
 	activeBundle *config.SignedBundle
@@ -904,6 +941,24 @@ func newSyncRunner(cfg config.Config, activeBundle *config.SignedBundle, store c
 	return &syncRunner{cfg: cfg, activeBundle: activeBundle, store: store, publicIPs: publicIPs}
 }
 
+func (s *syncRunner) runningBundle() *config.SignedBundle {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.RemoteBundle
+}
+
+func (s *syncRunner) prepareKeys(ctx context.Context, challenge string) (enroll.KeyProof, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	keys, proof, err := enroll.NewClient(s.cfg).PrepareKeys(ctx, challenge)
+	if err != nil {
+		return enroll.KeyProof{}, err
+	}
+	// Retain the working public keys until the next active revision arrives.
+	both := append(append([]config.Key{}, s.cfg.RemoteBundle.Keyset...), keys...)
+	return proof, s.keys.Replace(both)
+}
+
 // run performs one sync and records the outcome. It locks so a reload request
 // and the periodic loop never pull concurrently. The returned error lets the
 // controller's /_lg/control/cert/reload trigger see a failure (502) instead of
@@ -913,12 +968,65 @@ func (s *syncRunner) run(ctx context.Context) error {
 	defer s.mu.Unlock()
 	bundle, err := syncControllerState(ctx, s.cfg, s.activeBundle, s.store, s.publicIPs)
 	s.activeBundle = bundle
+	if active := s.cfg.RemoteBundle; active != nil && bundle != nil && bundle.Version > active.Version {
+		applied, applyErr := s.applyLiveConfig(active, bundle)
+		if applyErr != nil {
+			return applyErr
+		}
+		if reportErr := enroll.NewClient(s.cfg).ReportConfig(ctx, bundle.Version, applied); reportErr != nil {
+			logging.Warnf("config status report failed: %v", reportErr)
+		}
+	}
 	return err
 }
 
-func startControllerSync(ctx context.Context, runner *syncRunner) {
+// The caller holds s.mu. Domain changes also affect TLS and listener setup.
+// Check all restart-only fields before publishing any part of a revision.
+func (s *syncRunner) applyLiveConfig(active, bundle *config.SignedBundle) (bool, error) {
+	if active.NodeID != bundle.NodeID || active.Domain != bundle.Domain {
+		return false, nil
+	}
+	next := s.cfg
+	policyChanged := active.DynamicIP != bundle.DynamicIP || !reflect.DeepEqual(active.Features, bundle.Features) ||
+		!reflect.DeepEqual(active.Limits, bundle.Limits)
+	if policyChanged {
+		if s.loadSettings == nil || s.publish == nil {
+			return false, nil
+		}
+		effective, err := s.loadSettings(bundle)
+		if err != nil {
+			return false, err
+		}
+		next.Features, next.DynamicIP, next.Limits = effective.Features, effective.DynamicIP, effective.Limits
+	}
+	if active.ConfigKID != bundle.ConfigKID || !reflect.DeepEqual(active.Keyset, bundle.Keyset) {
+		if s.keys == nil {
+			return false, nil
+		}
+		if err := s.keys.Replace(bundle.Keyset); err != nil {
+			return false, err
+		}
+	}
+	next.RemoteBundle = bundle
+	if policyChanged {
+		s.publish(next)
+	}
+	s.cfg = next
+	return true, nil
+}
+
+func startControllerSync(ctx context.Context, runner *syncRunner, startup config.Config) {
+	// The startup pull happens before the listener and handlers exist.
+	// Confirm the actual running revision without waiting for another pull.
+	if active := startup.RemoteBundle; active != nil {
+		reportCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if err := enroll.NewClient(startup).ReportConfig(reportCtx, active.Version, true); err != nil {
+			logging.Warnf("initial config status report failed: %v", err)
+		}
+		cancel()
+	}
 	for {
-		interval := syncInterval(runner.cfg, runner.store)
+		interval := syncInterval(startup, runner.store)
 		timer := time.NewTimer(interval)
 		select {
 		case <-timer.C:

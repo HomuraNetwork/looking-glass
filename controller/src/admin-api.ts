@@ -1,3 +1,4 @@
+import { migrationPlan, migrateKeys, redeployKeys } from "./key-migration";
 import type { AppRuntime } from "./app";
 import { Env } from "./config";
 import { requireAdmin } from "./admin-auth";
@@ -33,7 +34,7 @@ import {
 import {
   ACMERequestError, managedCertificateDomains,
   beginManagedCertificateOrder, finalizeManagedCertificateOrder, cancelManagedCertificateOrder, pendingCertificateOrder,
-  withCertificateIssuanceLock,
+  withCertificateIssuanceLock, rolloverAccount,
   requestZeroSSLEABCredentials,
 } from "./acme";
 import { isSafePublicLink } from "./safe-url";
@@ -128,7 +129,7 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
   const install = init ? await getAgentInstallConfig(env.DB) : null;
   // Nudge the node so a config change takes effect promptly; failures are
   // non-fatal (a node without a valid certificate recovers on its own).
-  if (oldNode) {
+  if (oldNode && (!("config_version" in saved) || saved.config_version !== oldNode.config_version)) {
     const task = triggerNodeSync(env, saved);
     runtime?.waitUntil?.(task);
   }
@@ -312,6 +313,23 @@ export async function handleAdminDNSSettings(request: Request, env: Env): Promis
   return json({ settings });
 }
 
+export async function handleAdminNodeSync(request: Request, env: Env): Promise<Response> {
+  const auth = await requireAdmin(request, env);
+  if (auth) return auth;
+  if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
+  const { internal_id } = await readJSON<{ internal_id?: string }>(request);
+  const node = internal_id ? await getAdminNode(env.DB, internal_id) : null;
+  if (!node) return json({ error: "node_not_found" }, { status: 404 });
+  if (node.config_applied_version === node.config_version) return json({ status: "applied" });
+  const delivery = await triggerNodeSync(env, node);
+  // A successful HTTP response alone does not confirm the running revision.
+  const current = await getAdminNode(env.DB, node.internal_id);
+  if (!current) return json({ error: "node_not_found" }, { status: 404 });
+  if (current.config_applied_version === current.config_version) return json({ status: "applied" });
+  if (current.config_staged_version === current.config_version) return json({ status: "restart" });
+  return json({ status: delivery.ok ? "pending" : "unreachable" });
+}
+
 export async function handleAdminNodeCheck(request: Request, env: Env): Promise<Response> {
   const auth = await requireAdmin(request, env);
   if (auth) return auth;
@@ -467,6 +485,27 @@ async function checkInfo(input: { env: Env; nodeID: string; domain: string; port
   }
 }
 
+export async function handleAdminKeyMigration(request: Request, env: Env): Promise<Response> {
+  const auth = await requireAdmin(request, env);
+  if (auth) return auth;
+  if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
+  if (request.method === "GET") return json(await migrationPlan(env.DB));
+  if (request.method !== "POST") return methodNotAllowed();
+  const body = await readJSON<{ action?: string; confirm?: string; digest?: string }>(request);
+  if (body.confirm !== "MIGRATE_P384") return json({ error: "confirmation_required" }, { status: 400 });
+  if (body.action === "cluster" && body.digest) return json(await migrateKeys(env, body.digest));
+  if (body.action === "redeploy") return json(await redeployKeys(env));
+  if (body.action === "account") {
+    try {
+      const locked = await withCertificateIssuanceLock(env, () => rolloverAccount(env));
+      return json(locked.ran ? locked.value : { status: "busy" });
+    } catch {
+      return json({ status: "account_retry" });
+    }
+  }
+  return json({ error: "invalid_migration" }, { status: 400 });
+}
+
 export async function handleAdminRuntimeSecrets(request: Request, env: Env): Promise<Response> {
   const auth = await requireAdmin(request, env);
   if (auth) return auth;
@@ -477,6 +516,9 @@ export async function handleAdminRuntimeSecrets(request: Request, env: Env): Pro
   if (!body.key || !isRuntimeSecretKey(body.key)) return json({ error: "invalid_secret_key" }, { status: 400 });
   if (body.reset === true) {
     return json({ error: "secret_reset_disabled" }, { status: 400 });
+  }
+  if (body.key === "ACME_ACCOUNT_JWK" && await env.DB.prepare("SELECT key FROM runtime_secrets WHERE key = ?").bind("_acme_rollover").first()) {
+    return json({ error: "finish_account_rollover_first" }, { status: 409 });
   }
   const current = await runtimeSecretStatus(env.DB, body.key);
   if (current.configured && body.override !== true) return json({ error: "secret_override_required" }, { status: 409 });
@@ -524,6 +566,7 @@ export async function handleAdminCertificates(request: Request, env: Env, runtim
     cert_expires_at?: number;
     domains?: string[];
     email?: string;
+    onlyIfMissing?: boolean;
   }>(request);
   if (body.action === "reissue") {
     try {
@@ -570,11 +613,32 @@ export async function handleAdminCertificates(request: Request, env: Env, runtim
     const email = body.email?.trim() || "";
     if (!email) return json({ error: "acme_account_email_required" }, { status: 400 });
     try {
-      const result = await requestZeroSSLEABCredentials(email);
-      await setProjectSetting(env.DB, "ACME_ACCOUNT_EMAIL", result.email);
-      await setProjectSetting(env.DB, "ACME_EAB_KEY_ID", result.keyID);
-      await setProjectSetting(env.DB, "ACME_EAB_ALG", result.alg);
-      await setRuntimeSecret(env.DB, "ACME_EAB_HMAC_KEY", result.hmacKey);
+      const db = env.DB;
+      const locked = await withCertificateIssuanceLock(env, async () => {
+        if (body.onlyIfMissing && (await getStringProjectSetting(db, "ACME_EAB_KEY_ID") ||
+          (await runtimeSecretStatus(db, "ACME_EAB_HMAC_KEY")).configured ||
+          (await runtimeSecretStatus(db, "ACME_ACCOUNT_JWK")).configured ||
+          await getStringProjectSetting(db, "ACME_ACCOUNT_EMAIL") !== email)) return null;
+        const result = await requestZeroSSLEABCredentials(email);
+        if (!result.keyID || !result.hmacKey) throw new Error("invalid_eab_pair");
+        // Store the pair atomically. A partial save cannot be used for registration.
+        const now = Math.floor(Date.now() / 1000);
+        const settings = { ACME_ACCOUNT_EMAIL: result.email, ACME_EAB_KEY_ID: result.keyID, ACME_EAB_ALG: result.alg };
+        await db.batch([
+          ...Object.entries(settings).map(([key, value]) => db.prepare(
+            `INSERT INTO project_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+          ).bind(key, JSON.stringify(value), now)),
+          db.prepare(
+            `INSERT INTO runtime_secrets (key, value, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+          ).bind("ACME_EAB_HMAC_KEY", result.hmacKey, now),
+        ]);
+        return result;
+      });
+      if (!locked.ran) return json({ error: "issuance_in_progress" }, { status: 409 });
+      const result = locked.value;
+      if (!result) return json({ error: "acme_settings_changed" }, { status: 409 });
       return json(await withCertificateDebug(env, "sync", {
         status: "registered",
         provider: "zerossl",
@@ -753,6 +817,17 @@ export async function handleAdminProjectSettings(request: Request, env: Env): Pr
     return json(await projectSettingStatus(env.DB, body.key));
   }
   try {
+    if (body.key === "CHALLENGE_PROVIDER") {
+      const keys = { turnstile: "TURNSTILE", recaptcha: "RECAPTCHA", hcaptcha: "HCAPTCHA" } as const;
+      if (typeof body.value !== "string" || !Object.hasOwn(keys, body.value)) {
+        return json({ error: "invalid_challenge_provider" }, { status: 400 });
+      }
+      const prefix = keys[body.value as keyof typeof keys];
+      if (!(await projectSettingStatus(env.DB, `${prefix}_SITE_KEY`)).configured ||
+          !(await runtimeSecretStatus(env.DB, `${prefix}_SECRET_KEY`)).configured) {
+        return json({ error: "challenge_credentials_required" }, { status: 409 });
+      }
+    }
     await setProjectSetting(env.DB, body.key, body.value);
   } catch (error) {
     if (error instanceof Error && error.message === "setting_value_required") return json({ error: "setting_value_required" }, { status: 400 });

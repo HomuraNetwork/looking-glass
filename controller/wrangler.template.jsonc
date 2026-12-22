@@ -3,6 +3,10 @@
   "name": "__WORKER_NAME__",
   "main": "./src/index.ts",
   "compatibility_date": "2026-09-21",
+  // Workers rejects redirect: "error" before sending a request unless this
+  // flag is enabled for compatibility dates before 2026-12-22. Challenge
+  // verification and Agent key migration rely on it to fail closed on redirects.
+  "compatibility_flags": ["fetch_redirect_error"],
   // Node.js compatibility (nodejs_compat + nodejs_compat_v2) is enabled by
   // default for compatibility dates >= 2026-08-04, so the flags are omitted
   // deliberately — adding them is redundant and wrangler ignores them.

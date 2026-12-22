@@ -454,11 +454,15 @@ func encryptedEnvelopeForTest(t *testing.T, publicKey string, bundle config.Cert
 	if err != nil {
 		t.Fatal(err)
 	}
-	recipient, err := ecdh.P256().NewPublicKey(recipientBytes)
+	curve, alg := ecdh.P384(), "ECDH-P384+A256GCM"
+	if len(recipientBytes) == 65 {
+		curve, alg = ecdh.P256(), "ECDH-P256+A256GCM"
+	}
+	recipient, err := curve.NewPublicKey(recipientBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ephemeral, err := ecdh.P256().GenerateKey(rand.Reader)
+	ephemeral, err := curve.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -484,7 +488,7 @@ func encryptedEnvelopeForTest(t *testing.T, publicKey string, bundle config.Cert
 		t.Fatal(err)
 	}
 	envelope := certificateEnvelope{
-		Alg:        "ECDH-P256+A256GCM",
+		Alg:        alg,
 		EPK:        base64.RawURLEncoding.EncodeToString(ephemeral.PublicKey().Bytes()),
 		IV:         base64.RawURLEncoding.EncodeToString(iv),
 		Ciphertext: base64.RawURLEncoding.EncodeToString(aead.Seal(nil, iv, plaintext, nil)),
@@ -517,5 +521,36 @@ func TestLoadBootstrapReadsCurlWrittenBootstrapFile(t *testing.T) {
 	}
 	if bootstrap.NodeToken != "lgnode_from_bootstrap" || bootstrap.Config.Domain != "edge01.example.net" {
 		t.Fatalf("bootstrap = %#v", bootstrap)
+	}
+}
+
+func TestCertificateIdentityUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	fresh, err := loadOrCreateIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pub := range []string{fresh.PublicKey, fresh.EncryptionPublicKey} {
+		raw, err := base64.RawURLEncoding.DecodeString(pub)
+		if err != nil || len(raw) != 97 {
+			t.Fatal("expected uncompressed P-384 identity")
+		}
+	}
+	old, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := identityFile{EncryptionPublicKey: base64.RawURLEncoding.EncodeToString(old.PublicKey().Bytes()), EncryptionPrivateKey: base64.RawURLEncoding.EncodeToString(old.Bytes())}
+	if err := writeIdentity(filepath.Join(dir, "agent-identity.json"), legacy); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(config.Config{DataDir: dir})
+	encrypted := encryptedEnvelopeForTest(t, legacy.EncryptionPublicKey, config.CertificateBundle{NodeID: "legacy"})
+	bundle, err := client.decodeCertificateBundle(encrypted)
+	if err != nil || bundle.NodeID != "legacy" {
+		t.Fatalf("existing identity failed: %v", err)
+	}
+	if _, err := client.decodeCertificateBundle(encryptedEnvelopeForTest(t, fresh.EncryptionPublicKey, config.CertificateBundle{})); err == nil {
+		t.Fatal("accepted wrong recipient curve")
 	}
 }

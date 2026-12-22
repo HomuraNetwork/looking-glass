@@ -213,7 +213,7 @@ The image includes `curl`, `iperf3`, `iputils`, `mtr`, and `traceroute`. The Age
 
 ## TLS certificates
 
-The Agent serves HTTPS itself. Initialization creates a self-signed ECDSA certificate, so an existing Nginx or Caddy installation is unnecessary.
+The Agent serves HTTPS itself. Initialization creates a self-signed ECDSA P-384 certificate, so an existing Nginx or Caddy installation is unnecessary.
 
 The Controller can deliver an ACME-issued or manually imported certificate. The Agent stores the active certificate as `tls.crt` and `tls.key` in the data directory and loads an updated certificate for new TLS connections without reinstalling the Agent.
 
@@ -221,7 +221,7 @@ The Controller can deliver an ACME-issued or manually imported certificate. The 
 
 Initial enrollment uses a one-time Init Token. After enrollment, the Agent stores its own Node ID and Node Token. Configuration sync, heartbeats, and update checks use this node identity.
 
-Runtime configuration from the Controller is signed with Ed25519. The Agent accepts it only after signature verification. It covers allowed tests, job timeouts, output limits, download limits, iPerf3 sessions, port ranges, and related policy. Do not edit `config.json` to bypass these policies.
+Runtime configuration from the Controller is signed with ES384 (or Ed25519 for existing keys). The Agent accepts it only after signature verification. It covers allowed tests, job timeouts, output limits, download limits, iPerf3 sessions, port ranges, and related policy. Do not edit `config.json` to bypass these policies.
 
 The Agent also rechecks each target before execution. When private-target protection is enabled, private addresses, unresolvable targets, and targets that do not match the requested address family are rejected.
 
@@ -234,7 +234,7 @@ hlg-agent upgrade --check
 sudo hlg-agent upgrade
 ```
 
-The update descriptor contains the Build ID, target architecture, size, SHA-256 digest, Node ID, expiration, and Ed25519 signature. The Agent verifies all fields before atomically replacing its binary and restarting the service. If the restart fails, it restores the backup binary.
+The update descriptor contains the Build ID, target architecture, size, SHA-256 digest, Node ID, expiration, and ES384 (or Ed25519 for existing keys) signature. The Agent verifies all fields before atomically replacing its binary and restarting the service. If the restart fails, it restores the backup binary.
 
 Reinstall the current build:
 

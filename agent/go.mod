@@ -1,8 +1,8 @@
 module hlg
 
-go 1.26.10
+go 1.26.12
 
-toolchain go1.27.3
+toolchain go1.27.5
 
 require (
 	github.com/creack/pty v1.1.24

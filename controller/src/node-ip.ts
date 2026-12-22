@@ -40,8 +40,8 @@ export async function syncNodePublicIPs(env: Env, nodeID: string, report: NodeIP
     if (credentials === undefined) credentials = report.syncDNS === false ? null : await dnsCredentials(env);
 
     const now = Math.floor(Date.now() / 1000);
-    const guard = "id = ? AND config_version = ? AND public_ipv4 IS ? AND public_ipv6 IS ?";
-    const expected = [internalNodeID, node.config_version, node.public_ipv4 ?? null, node.public_ipv6 ?? null];
+    const guard = "id = ? AND config_version = ? AND public_ipv4 IS ? AND public_ipv6 IS ? AND domain_v4 IS ? AND domain_v6 IS ?";
+    const expected = [internalNodeID, node.config_version, node.public_ipv4 ?? null, node.public_ipv6 ?? null, node.domain_v4 ?? null, node.domain_v6 ?? null];
     const update = env.DB.prepare(
       `UPDATE nodes SET public_ipv4 = ?, public_ipv6 = ?, config_version = config_version + 1, updated_at = ?
        WHERE ${guard}`,
@@ -127,6 +127,8 @@ async function clearPendingNodeDNS(db: SqlDatabase, id: string, info: string) {
 export interface DNSPlan {
   internal_id: string;
   version: number | null;
+  domain_v4?: string;
+  domain_v6?: string;
   create: boolean;
   stale: DNSRecord[];
 }
@@ -136,6 +138,8 @@ export function nodeDNSPlan(previous: PublicNode | null, current: AdminNode | nu
   return {
     internal_id: (current ?? previous!).internal_id,
     version: current?.config_version ?? null,
+    domain_v4: current?.domain_v4,
+    domain_v6: current?.domain_v6,
     create: !previous,
     stale: previous ? recordsFromSavedNode(previous).filter((record) => !keys.has(dnsRecordKey(record))) : [],
   };
@@ -147,7 +151,10 @@ export async function syncManualNodeDNS(
   return withNodeDNSLock(db, id, async (deadline) => {
     if (plan) {
       const node = await getAdminNode(db, id);
-      if ((node?.config_version ?? null) !== plan.version) throw new RequestError(409, "node_changed");
+      if ((node?.config_version ?? null) !== plan.version ||
+          node?.domain_v4 !== plan.domain_v4 || node?.domain_v6 !== plan.domain_v6) {
+        throw new RequestError(409, "node_changed");
+      }
       desired = node ? recordsFromSavedNode(node) : [];
     }
     return applyAdminDNS(db, id, credentials, desired, deadline, plan, approved);

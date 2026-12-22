@@ -100,7 +100,7 @@ func TestConfigVerifyKeySelectsConfigUseOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !got.Equal(pub) {
+	if !pub.Equal(got) {
 		t.Fatalf("key mismatch")
 	}
 	// A key that exists but is not config_verify must be refused.

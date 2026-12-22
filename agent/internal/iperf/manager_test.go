@@ -702,3 +702,46 @@ func observeClientParametersWith(limiter *iperfRunLimiter, params iperfClientPar
 	}
 	return closed
 }
+
+func TestReloadPreservesSessionsAndReservations(t *testing.T) {
+	entered, resume := make(chan struct{}), make(chan struct{})
+	cfg := Config{PortMin: 31000, PortMax: 31000, ActiveLimit: 1,
+		StartServer: func(_ context.Context, port, _, _, _, _ int, _ func(Event)) (Process, error) {
+			if port == 31000 {
+				close(entered)
+				<-resume
+			}
+			return newBlockingProcess(), nil
+		}, ConfirmListen: func(context.Context, int) error { return nil }}
+	m := NewManager(cfg)
+	result := make(chan error, 1)
+	go func() { _, err := m.Open(t.Context(), OpenRequest{SessionID: "first"}); result <- err }()
+	<-entered
+	cfg.PortMin, cfg.PortMax, cfg.MaxParallel = 32000, 32000, 2
+	m.Reload(cfg)
+	_, err := m.Open(t.Context(), OpenRequest{SessionID: "second"})
+	close(resume)
+	if err != ErrLimit {
+		t.Fatal("reload dropped the pending reservation")
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close("first")
+	cfg.ActiveLimit = 2
+	m.Reload(cfg)
+	first, err := m.Open(t.Context(), OpenRequest{SessionID: "first"})
+	if err != nil || !first.Reused || first.Port != 31000 {
+		t.Fatal("lost active session")
+	}
+	second, err := m.Open(t.Context(), OpenRequest{SessionID: "second", Parallel: 8})
+	if err != nil || second.Port != 32000 || !strings.Contains(second.Command, "-P 2 ") {
+		t.Fatalf("new limits ignored: %v %s", err, second.Command)
+	}
+	defer m.Close("second")
+	cfg.Disabled = true
+	m.Reload(cfg)
+	if _, err := m.Open(t.Context(), OpenRequest{SessionID: "third"}); err != ErrBadRequest || m.Active() != 2 {
+		t.Fatal("disabling must only prevent new sessions")
+	}
+}

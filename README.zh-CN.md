@@ -53,8 +53,20 @@ Controller 提供 `/admin` 管理后台，可用于：
 - 查看节点在线状态、心跳和版本
 - 配置站点名称、Logo、主题、导航和页脚
 - 管理 Agent TLS 证书
-- 配置 Cloudflare Turnstile 和私有地址探测保护
+- 配置 Cloudflare Turnstile、hCaptcha 或 Google reCAPTCHA v2 和私有地址探测保护
 - 启用管理员 TOTP 两步验证
+
+### 验证码
+
+在 **System config → Challenge** 选择 Turnstile、hCaptcha 或 reCAPTCHA v2 复选框。先在服务商处添加 Looking Glass 公开页面的域名，再保存站点密钥和私钥。切换服务商时点击 **Use this provider**，然后刷新公开页面。各服务商独立保存凭据。下载、iPerf3 和网络诊断共用服务端校验，前端按需加载所选组件。
+
+原有 Turnstile 配置继续生效。全新安装未配置验证码时可直接测试。明确切换服务商后需要有效凭据。校验失败或读取配置出错时，会阻止新的受保护请求。
+
+### 配置生效方式
+
+保存节点会立即通知 Agent 拉取配置。更新 Agent 后，功能开关、动态 IP 模式、签名密钥、下载限制、诊断限制和 iPerf3 设置均可热加载。新请求使用新设置，已有会话、下载用量和防重放记录会保留。健康探测接口保持可用。本地文件、环境变量和命令行参数仍按启动时的优先级生效。
+
+有心跳记录的节点显示 **config pending** 时，可以点击 **Sync now** 重试。只有 Agent 回报正在运行的版本才算生效。节点主域名变更需要重启 Agent，旧版 Agent 不支持热加载的配置也会显示 **restart required**。修改本地监听地址等进程级设置仍需重启。
 
 ---
 
@@ -177,7 +189,7 @@ pnpm build:cf
 
 - Node.js 26.12.1 或更高版本
 - pnpm 12.7
-- Go 1.26.10 或更高版本（推荐 Go 1.27.3）
+- Go 1.26.12 或更高版本（推荐 Go 1.27.5）
 - Docker 和 Docker Buildx
 - Cloudflare Account、D1 数据库，以及具有 Workers 和 D1 编辑权限的 API Token
 
@@ -227,6 +239,20 @@ Controller 支持集中管理 Agent TLS 证书，包括：
 - Agent 自签名证书
 - 手动导入证书
 - 使用 DNS-01 的 ACME 自动签发和续期
+
+### 存量部署的密钥迁移
+
+新生成的自签名证书和 ACME 证书使用 ECDSA P-384。现有证书在替换前继续生效。手工导入的证书仍需手工替换。
+
+1. 保留原密钥，先更新 Controller，再将全部已注册 Agent 升级到支持迁移的版本。妥善保管并备份 Agent 数据目录，包括其中的 `p384/` 子目录。先处理待应用的配置或需要重启的节点。
+2. 进入 **System → Signing keys → Review P-384 migration**，核对节点、签名密钥和 ACME 选项。轮换签名密钥会使已签发的旧令牌失效，建议安排维护窗口。
+3. 点击一次 **Migrate and deploy**。各 Agent 在本地准备新身份，并用旧密钥签名证明。全部节点就绪后，Controller 一次切换节点公钥和旧签名密钥，重新加密托管证书并触发热加载。节点注册令牌保持不变。下发未确认时可点 **Retry delivery**，不会重复轮换或执行远程系统命令。
+4. 已有 P-256 ACME 账户通过 CA 的 `keyChange` 接口轮换，再用 ES384 核对账户 URL 保持不变。请先完成进行中的订单。如果 CA 响应丢失，请重新打开向导完成确认后再续期。CA 不支持轮换时可以保留旧账户密钥。请勿直接覆盖账户密钥。
+5. 默认等续期再替换站点证书。勾选 **Reissue now** 可立即发起 DNS-01 验证、签发并下发。ZeroSSL 会复用已有凭据。新账户尚无 EAB 时，先保存邮箱，再在向导中确认 ZeroSSL 条款即可自动注册。EAB 信息不完整时请先在 **Certificates** 核对。
+
+执行期间请保持向导打开。节点迁移、账户轮换和证书签发分别保存进度。中断后可重新检查当前状态，在 **Certificates** 查看未完成订单。后续步骤失败不会撤销已经完成的步骤。
+
+`config pending` 表示 Controller 正等待确认。只有 Agent 确认已下载最新配置且运行中的设置仍需重启才会显示 `restart required`。仅编辑展示信息或同步 DNS 无需重启。
 
 > [!NOTE]
 > Cloudflare Workers 环境下访问 Let's Encrypt ACME 服务会发生连接错误，无法完成自动签发。可以改用 ZeroSSL（支持通过邮箱申请 EAB 凭据）、Google Trust Services 或自定义 ACME 服务。也可以继续使用 Agent 自签名证书，或在 `/admin` 中手动导入证书。
@@ -287,7 +313,7 @@ https://your-looking-glass.example/admin
 
 1. 初始化数据库并创建第一个管理员
 2. 配置站点信息和签名密钥
-3. 按需配置节点域名、Turnstile、证书和安全选项
+3. 按需配置节点域名、验证码、证书和安全选项
 4. 在节点管理中创建 Agent 节点
 5. 将生成的一次性安装命令复制到目标服务器执行
 
@@ -333,7 +359,7 @@ LG_BUILD_ID="$(git log -1 --format=%h -- agent 2>/dev/null || echo latest)" \
 | Self-hosted Deployment | Docker |
 | Self-hosted Database | SQLite（`node:sqlite`） |
 | Agent Communication | HTTPS / TLS |
-| Configuration / Update Signing | Ed25519 |
+| 配置与升级签名 | ES384（兼容已有 Ed25519 密钥） |
 | Certificate Management | ACME / DNS-01 |
 | MTR ASN Lookup | Team Cymru Bulk Whois |
 | Route Testing | Ping / Traceroute / MTR / NextTrace |

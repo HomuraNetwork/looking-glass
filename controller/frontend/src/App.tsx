@@ -68,7 +68,8 @@ function PublicApp() {
   const [loadingNodes, setLoadingNodes] = useState(true);
   const [selectedId, setSelectedId] = useState("");
   const [branding, setBranding] = useState(bootConfig?.branding ?? fallbackBranding);
-  const [challengeSiteKey, setChallengeSiteKey] = useState(bootConfig?.challenge?.site_key ?? "");
+  const [challenge, setChallenge] = useState(bootConfig?.challenge);
+  const challengeSiteKey = challenge?.required ? challenge.site_key : "";
   const [debugStreams, setDebugStreams] = useState(bootConfig?.debug?.streams ?? true);
   const [clientInfo, setClientInfo] = useState<ClientInfo | null>(null);
   const [clientTrace, setClientTrace] = useState<ClientTraceInfo | null>(null);
@@ -87,7 +88,7 @@ function PublicApp() {
       publicConfig()
         .then((cfg) => {
           setBranding(cfg.branding ?? fallbackBranding);
-          setChallengeSiteKey(cfg.challenge?.site_key ?? "");
+          setChallenge(cfg.challenge);
           setDebugStreams(cfg.debug?.streams ?? true);
         })
         .catch(() => {});
@@ -187,13 +188,13 @@ function PublicApp() {
                 clientInfo={clientInfo}
                 loading={loadingNodes}
               />
-              {enabled("download") && <DownloadTest key={selectedId} className="min-h-0 lg:flex-1" node={selected} challengeSiteKey={challengeSiteKey} />}
+              {enabled("download") && <DownloadTest key={selectedId} className="min-h-0 lg:flex-1" node={selected} challengeSiteKey={challengeSiteKey} challengeProvider={challenge?.provider} challengeRequired={challenge?.required} />}
             </div>
             {diagnostics ? <LGTerminal
               className="min-h-[20rem] lg:min-h-0 lg:h-[30rem] [@media_(min-height:846px)]:lg:h-auto"
               node={selected}
               debugEnabled={debugStreams}
-              challengeSiteKey={challengeSiteKey}
+              challengeSiteKey={challengeSiteKey} challengeProvider={challenge?.provider} challengeRequired={challenge?.required}
               onDebug={onDebugLG}
             /> : (
               <p className="p-4 text-sm text-muted-foreground">
@@ -203,7 +204,7 @@ function PublicApp() {
             {enabled("iperf3") && <IperfSession key={selectedId}
               className="min-h-[17rem] lg:col-span-2 lg:min-h-0"
               node={selected}
-              challengeSiteKey={challengeSiteKey}
+              challengeSiteKey={challengeSiteKey} challengeProvider={challenge?.provider} challengeRequired={challenge?.required}
               onDebug={onDebugIperf}
             />}
           </div>

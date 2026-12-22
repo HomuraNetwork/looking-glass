@@ -35,6 +35,7 @@ export interface AdminNode extends PublicNode {
    * config; compare with config_version to tell whether it is up to date.
    */
   config_applied_version?: number;
+  config_staged_version?: number;
   /** Operator-controlled list position; lower sorts first, null sorts last. */
   display_order?: number | null;
   version?: string;
@@ -80,6 +81,7 @@ interface AdminNodeRow extends NodeRow {
   hidden: number;
   config_version: number;
   config_applied_version: number | null;
+  config_staged_version?: number | null;
   display_order: number | null;
   version: string | null;
   build_id: string | null;
@@ -170,6 +172,10 @@ async function findPublicNode(db: SqlDatabase | undefined, key: "id" | "slug", v
   return row ? nodeRowToPublic(row) : null;
 }
 
+const stagedVersion = `(SELECT CAST(info AS INTEGER) FROM node_events WHERE id = 'config_staged:' || nodes.id
+                 AND type = 'config_staged' AND CAST(info AS INTEGER) = nodes.config_version
+                 AND COALESCE(nodes.config_applied_version, 0) < nodes.config_version) AS config_staged_version`;
+
 export async function listAdminNodes(db: SqlDatabase): Promise<AdminNode[]> {
   const result = await db
     .prepare(
@@ -177,6 +183,7 @@ export async function listAdminNodes(db: SqlDatabase): Promise<AdminNode[]> {
               COALESCE(nodes.slug, nodes.id) AS slug,
               description, buy_url, buy_label, bgp_url, profile_id, enabled, hidden,
               maintenance, dynamic_ip, config_version, config_applied_version, display_order, version, build_id, capabilities, nodes.created_at AS created_at, nodes.updated_at AS updated_at, nodes.last_seen_at AS last_seen_at,
+              ${stagedVersion},
               node_profiles.config_json AS profile_config_json
        FROM nodes
        LEFT JOIN node_profiles ON node_profiles.id = COALESCE(nodes.profile_id, 'default')
@@ -202,7 +209,7 @@ async function findAdminNode(db: SqlDatabase | undefined, key: "id" | "slug", va
               COALESCE(nodes.slug, nodes.id) AS slug,
               description, buy_url, buy_label, bgp_url, profile_id, enabled, hidden,
               maintenance, dynamic_ip, config_version, config_applied_version, display_order, version, build_id, capabilities, nodes.created_at AS created_at, nodes.updated_at AS updated_at,
-              node_profiles.config_json AS profile_config_json
+              ${stagedVersion}, node_profiles.config_json AS profile_config_json
        FROM nodes
        LEFT JOIN node_profiles ON node_profiles.id = COALESCE(nodes.profile_id, 'default')
        WHERE ${key === "id" ? "nodes.id" : publicName} = ?
@@ -221,6 +228,8 @@ export async function upsertNode(db: SqlDatabase, input: NodeUpsert): Promise<Pu
     : await getAdminNodeBySlug(db, slug);
   const profileID = input.profile_id ?? "default";
   const features = input.features ?? existing?.features ?? await defaultFeaturesForProfile(db, profileID);
+  // A feature list is a set in the signed bundle. Preserve its stored order on metadata-only edits.
+  const sameFeatures = existing && JSON.stringify([...features].sort()) === JSON.stringify([...existing.features].sort());
   const row = {
     id: existing?.internal_id ?? (input.internal_id?.trim() || crypto.randomUUID()),
     slug,
@@ -250,7 +259,7 @@ export async function upsertNode(db: SqlDatabase, input: NodeUpsert): Promise<Pu
     // Preserve the version string reported by the agent instead of inventing
     // one on every admin edit; it is unknown until the node first reports.
     version: existing?.version ?? null,
-    capabilities: JSON.stringify(features),
+    capabilities: JSON.stringify(sameFeatures ? existing.features : features),
     created_at: now,
     updated_at: now,
   };
@@ -277,10 +286,14 @@ export async function upsertNode(db: SqlDatabase, input: NodeUpsert): Promise<Pu
              hidden = ?,
              maintenance = ?,
              dynamic_ip = ?,
-             config_version = config_version + 1,
              display_order = ?,
              capabilities = ?,
-             updated_at = ?
+             updated_at = ?,
+             config_version = config_version + CASE WHEN
+               domain IS NOT ? OR COALESCE(profile_id, 'default') IS NOT ? OR dynamic_ip IS NOT ?
+               OR public_ipv4 IS NOT COALESCE(?, public_ipv4) OR public_ipv6 IS NOT COALESCE(?, public_ipv6)
+               OR (capabilities IS NOT ? AND (capabilities IS NOT NULL OR ? = 0))
+             THEN 1 ELSE 0 END
          WHERE id = ?`,
       )
       .bind(
@@ -306,6 +319,9 @@ export async function upsertNode(db: SqlDatabase, input: NodeUpsert): Promise<Pu
         row.display_order,
         row.capabilities,
         row.updated_at,
+        // Compare against the row at write time, including any concurrent IP report.
+        row.domain, row.profile_id, row.dynamic_ip,
+        input.public_ipv4 ?? null, input.public_ipv6 ?? null, row.capabilities, sameFeatures ? 1 : 0,
         row.id,
       )
       .run();
@@ -413,6 +429,7 @@ function nodeRowToAdmin(row: AdminNodeRow): AdminNode {
     hidden: row.hidden === 1,
     config_version: row.config_version ?? 1,
     config_applied_version: row.config_applied_version ?? 0,
+    config_staged_version: row.config_staged_version ?? undefined,
     display_order: row.display_order ?? null,
     version: row.version ?? undefined,
     build_id: row.build_id ?? null,
@@ -451,6 +468,7 @@ export async function deleteNode(db: SqlDatabase, nodeID: string): Promise<boole
       .prepare("UPDATE node_tokens SET revoked_at = ? WHERE node_id = ? AND revoked_at IS NULL")
       .bind(now, nodeID),
     db.prepare("DELETE FROM node_init_tokens WHERE node_id = ?").bind(nodeID),
+    db.prepare("DELETE FROM node_events WHERE id = ? AND type = 'config_staged'").bind(`config_staged:${nodeID}`),
     db.prepare("DELETE FROM enroll_tokens WHERE node_id = ?").bind(nodeID),
     db.prepare("DELETE FROM download_links WHERE node_id = ?").bind(nodeID),
     db.prepare("DELETE FROM iperf_sessions WHERE node_id = ?").bind(nodeID),

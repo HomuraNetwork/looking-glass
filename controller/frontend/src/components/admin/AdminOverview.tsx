@@ -32,6 +32,7 @@ export function AdminOverview({ nodes, secrets, settings, dnsConfigured, onSecti
   const secretOk = (key: string) => secrets.find((s) => s.key === key)?.configured === true;
   const settingOk = (key: string) => settings.find((s) => s.key === key)?.configured === true;
 
+  const provider = String(settings.find(s => s.key === "CHALLENGE_PROVIDER")?.value || "turnstile").toUpperCase();
   const enabled = nodes.filter((n) => n.enabled).length;
   const hidden = nodes.filter((n) => n.hidden).length;
   const maintenance = nodes.filter((n) => n.maintenance).length;
@@ -39,7 +40,7 @@ export function AdminOverview({ nodes, secrets, settings, dnsConfigured, onSecti
   const checklist: ChecklistItem[] = [
     {
       label: "Signing keys",
-      description: "Token, config & admin Ed25519 keys",
+      description: "Token, config & admin signing keys",
       done: secretOk("LG_TOKEN_SIGN_JWK") && secretOk("LG_CONFIG_SIGN_JWK") && secretOk("LG_ADMIN_SIGN_JWK"),
       section: "system",
       systemTab: "keys",
@@ -52,9 +53,9 @@ export function AdminOverview({ nodes, secrets, settings, dnsConfigured, onSecti
       systemTab: "dns",
     },
     {
-      label: "Turnstile",
+      label: "Bot verification",
       description: "Site key & secret for challenges",
-      done: settingOk("TURNSTILE_SITE_KEY") && secretOk("TURNSTILE_SECRET_KEY"),
+      done: settingOk(provider + "_SITE_KEY") && secretOk(provider + "_SECRET_KEY"),
       section: "system",
       systemTab: "challenge",
     },

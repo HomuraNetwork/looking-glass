@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -23,7 +24,7 @@ func TestAdminMiddlewareRejectsUnsignedAndAcceptsSignedRequest(t *testing.T) {
 	}
 	verifier := NewAdminVerifier(AdminVerifierConfig{
 		NodeID:     "testnode01",
-		PublicKeys: map[string]ed25519.PublicKey{"admin": pub},
+		PublicKeys: map[string]crypto.PublicKey{"admin": pub},
 		NonceCache: token.NewNonceCache(100, time.Minute),
 	})
 	handler := verifier.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -94,7 +95,7 @@ func TestAdminMiddlewareAcceptsPathOnlySignatureWithQuery(t *testing.T) {
 	}
 	verifier := NewAdminVerifier(AdminVerifierConfig{
 		NodeID:     "testnode01",
-		PublicKeys: map[string]ed25519.PublicKey{"admin": pub},
+		PublicKeys: map[string]crypto.PublicKey{"admin": pub},
 		NonceCache: token.NewNonceCache(100, time.Minute),
 	})
 	handler := verifier.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -115,7 +116,7 @@ func TestAdminMiddlewareRejectsInvalidSignatureWithoutQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	verifier := NewAdminVerifier(AdminVerifierConfig{
-		NodeID: "testnode01", PublicKeys: map[string]ed25519.PublicKey{"admin": pub},
+		NodeID: "testnode01", PublicKeys: map[string]crypto.PublicKey{"admin": pub},
 		NonceCache: token.NewNonceCache(100, time.Minute),
 	})
 	handler := verifier.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
@@ -136,7 +137,7 @@ func TestAdminMiddlewareDoesNotConsumeNonceOnInvalidSignature(t *testing.T) {
 		t.Fatal(err)
 	}
 	verifier := NewAdminVerifier(AdminVerifierConfig{
-		NodeID: "testnode01", PublicKeys: map[string]ed25519.PublicKey{"admin": pub},
+		NodeID: "testnode01", PublicKeys: map[string]crypto.PublicKey{"admin": pub},
 		NonceCache: token.NewNonceCache(100, time.Minute),
 	})
 	handler := verifier.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
@@ -166,7 +167,7 @@ func TestAdminMiddlewareBindsBodyAndRejectsReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	verifier := NewAdminVerifier(AdminVerifierConfig{NodeID: "testnode01", PublicKeys: map[string]ed25519.PublicKey{"admin": pub}, NonceCache: token.NewNonceCache(100, time.Minute)})
+	verifier := NewAdminVerifier(AdminVerifierConfig{NodeID: "testnode01", PublicKeys: map[string]crypto.PublicKey{"admin": pub}, NonceCache: token.NewNonceCache(100, time.Minute)})
 	handler := verifier.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	body := []byte(`{"ok":true}`)
 	req := httptest.NewRequest(http.MethodPost, "/_lg/control/sync", bytes.NewReader(body))
@@ -199,7 +200,7 @@ func TestAdminMiddlewareRejectsSignatureOverDifferentQuery(t *testing.T) {
 	}
 	verifier := NewAdminVerifier(AdminVerifierConfig{
 		NodeID:     "testnode01",
-		PublicKeys: map[string]ed25519.PublicKey{"admin": pub},
+		PublicKeys: map[string]crypto.PublicKey{"admin": pub},
 		NonceCache: token.NewNonceCache(100, time.Minute),
 	})
 	handler := verifier.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

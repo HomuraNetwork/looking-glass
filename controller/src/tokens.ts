@@ -24,6 +24,7 @@ const LIVE_SESSION_WINDOW_SECONDS = 60;
 interface DownloadRequest {
   node: string;
   size?: string;
+  challenge_token?: string;
   turnstile_token?: string;
 }
 
@@ -35,6 +36,7 @@ interface DownloadExtendRequest {
 
 interface LiveSessionRequest {
   node: string;
+  challenge_token?: string;
   turnstile_token?: string;
 }
 
@@ -47,12 +49,12 @@ export async function handleLiveSession(request: Request, env: Env): Promise<Res
   if (denied) return json({ error: denied }, { status: 403 });
   const internalNodeID = node.internal_id;
   const challenge = await createChallengeVerifier(env.DB).verify({
-    token: body.turnstile_token,
+    token: body.challenge_token ?? body.turnstile_token,
     request,
     idempotencyKey: crypto.randomUUID(),
   });
   if (challenge.status !== "success") {
-    return json({ error: challengeError(challenge.status), provider: challenge.provider }, { status: challengeStatusCode(challenge.status) });
+    return json({ error: challengeError(challenge.status, challenge.provider), provider: challenge.provider }, { status: challengeStatusCode(challenge.status) });
   }
 
   const rateLimit = await consumeRateLimit({
@@ -87,6 +89,7 @@ interface JobRequest {
   ipver: string;
   count: number;
   remote_dns?: boolean;
+  challenge_token?: string;
   turnstile_token?: string;
 }
 
@@ -102,12 +105,12 @@ export async function handleDownloadToken(request: Request, env: Env): Promise<R
   if (denied) return json({ error: denied }, { status: 403 });
   const internalNodeID = node.internal_id;
   const challenge = await createChallengeVerifier(env.DB).verify({
-    token: body.turnstile_token,
+    token: body.challenge_token ?? body.turnstile_token,
     request,
     idempotencyKey: crypto.randomUUID(),
   });
   if (challenge.status !== "success") {
-    return json({ error: challengeError(challenge.status), provider: challenge.provider }, { status: challengeStatusCode(challenge.status) });
+    return json({ error: challengeError(challenge.status, challenge.provider), provider: challenge.provider }, { status: challengeStatusCode(challenge.status) });
   }
 
   const rateLimit = await consumeRateLimit({
@@ -269,12 +272,12 @@ export async function handleJobToken(request: Request, env: Env): Promise<Respon
   if (denied) return json({ error: denied }, { status: 403 });
   const internalNodeID = node.internal_id;
   const challenge = await createChallengeVerifier(env.DB).verify({
-    token: body.turnstile_token,
+    token: body.challenge_token ?? body.turnstile_token,
     request,
     idempotencyKey: crypto.randomUUID(),
   });
   if (challenge.status !== "success") {
-    return json({ error: challengeError(challenge.status), provider: challenge.provider }, { status: challengeStatusCode(challenge.status) });
+    return json({ error: challengeError(challenge.status, challenge.provider), provider: challenge.provider }, { status: challengeStatusCode(challenge.status) });
   }
 
   const rateLimit = await consumeRateLimit({

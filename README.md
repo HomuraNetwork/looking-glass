@@ -53,8 +53,20 @@ The Controller provides an `/admin` panel for:
 - Viewing node availability, heartbeats, and versions
 - Configuring the site name, logo, theme, navigation, and footer
 - Managing Agent TLS certificates
-- Configuring Cloudflare Turnstile and private-address probe protection
+- Configuring Cloudflare Turnstile, hCaptcha or Google reCAPTCHA v2 and private-address probe protection
 - Enabling TOTP two-factor authentication for administrators
+
+### Bot verification
+
+Under **System config → Challenge**, choose Turnstile, hCaptcha or reCAPTCHA v2 (checkbox). Configure the public Looking Glass hostname with the provider. Save its site key and secret, then select **Use this provider** when switching. Each provider has separate credentials. Reload the public page after switching. The Controller verifies tokens for diagnostics, downloads and iPerf3. Only the selected widget loads when needed.
+
+Existing Turnstile settings still work. A fresh installation without credentials allows requests without a widget. Explicitly selected providers require working credentials. A failed verification or a database read error blocks new protected requests.
+
+### Applying configuration
+
+Saving a node triggers an immediate pull. With an updated Agent, feature switches, dynamic IP mode, signing keys, download limits, diagnostic limits and iPerf3 settings apply to new requests without restarting the process. Reloads preserve active sessions, download usage and replay protection. The health endpoint remains available. Local file, environment and CLI settings retain their startup precedence.
+
+For **config pending** on a previously seen Agent, choose **Sync now** to retry. Only the running revision confirms success. A changed node domain requires an Agent restart. Older Agents can also report **restart required** for settings they cannot reload. Process-level changes such as the bind address still require a restart.
 
 ---
 
@@ -177,7 +189,7 @@ You can also build and deploy from your local machine without GitHub Actions.
 
 - Node.js 26.12.1 or later
 - pnpm 12.7
-- Go 1.26.10 or later (Go 1.27.3 recommended)
+- Go 1.26.12 or later (Go 1.27.5 recommended)
 - Docker with Docker Buildx
 - A Cloudflare account, D1 database, and API token with Workers and D1 edit permissions
 
@@ -227,6 +239,20 @@ The Controller can centrally manage Agent TLS certificates using:
 - Agent self-signed certificates
 - Manually imported certificates
 - Automated ACME issuance and renewal with DNS-01
+
+### Upgrading existing keys
+
+New self-signed and ACME certificates use ECDSA P-384. Existing certificates stay active until replaced. Imported certificates still require manual replacement.
+
+1. Upgrade the Controller with the current keys, then upgrade every enrolled Agent to a version with migration support. Keep the Agent data directory, including its `p384/` subdirectory, private and backed up. Resolve any pending configuration or required restart first.
+2. In **System → Signing keys → Review P-384 migration**, review the nodes, signing keys and ACME options. Schedule a maintenance window. Switching signing keys invalidates outstanding signed tokens.
+3. Select **Migrate and deploy** once. Each Agent prepares its identity locally and proves continuity with its previous key. Only after all Agents are ready does the Controller switch enrolled public keys and legacy signing keys together. It re-encrypts managed certificates and requests a live reload. Node tokens are preserved. If delivery is unconfirmed, use **Retry delivery**. This does not rotate keys again or run shell commands.
+4. For an existing P-256 ACME account, the wizard uses the CA’s `keyChange` endpoint and verifies the same account URL with ES384. Finish any pending order first. If the CA response is lost, reopen the wizard to resume confirmation before renewal. An unsupported CA may require keeping the existing account key. Never overwrite it to simulate rollover.
+5. Optionally select **Reissue now** to start DNS-01 and deliver the replacement instead of waiting for renewal. ZeroSSL uses saved credentials. For a new account without EAB, save the email and explicitly accept the ZeroSSL terms in the wizard. An incomplete EAB pair requires review in **Certificates**.
+
+Keep the dialog open until completion. Node migration, account rollover and issuance are separate operations. If interrupted, review the current state and check **Certificates** for a pending order. A later failure does not undo completed steps.
+
+`config pending` means the Controller is waiting for confirmation. `restart required` means the agent downloaded the current revision but still serves older settings. Changing only metadata or synchronizing DNS does not require a restart.
 
 > [!NOTE]
 > Requests from Cloudflare Workers to the Let's Encrypt ACME service encounter connection errors, preventing automated issuance. Use ZeroSSL (including email-based EAB registration), Google Trust Services, or a custom ACME service instead. You can also keep the Agent's self-signed certificate or import a certificate in `/admin`.
@@ -287,7 +313,7 @@ Then:
 
 1. Initialize the database and create the first administrator
 2. Configure site information and signing keys
-3. Configure node domains, Turnstile, certificates, and security options as needed
+3. Configure node domains, bot verification, certificates, and security options as needed
 4. Create an Agent node under node management
 5. Run the generated one-time installation command on the target server
 
@@ -333,7 +359,7 @@ LG_BUILD_ID="$(git log -1 --format=%h -- agent 2>/dev/null || echo latest)" \
 | Self-hosted deployment | Docker |
 | Self-hosted database | SQLite (`node:sqlite`) |
 | Agent communication | HTTPS / TLS |
-| Configuration / update signing | Ed25519 |
+| Configuration / update signing | ES384 (existing Ed25519 keys supported) |
 | Certificate management | ACME / DNS-01 |
 | MTR ASN lookup | Team Cymru Bulk Whois |
 | Route testing | Ping / Traceroute / MTR / NextTrace |

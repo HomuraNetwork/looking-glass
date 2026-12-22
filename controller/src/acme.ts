@@ -3,7 +3,7 @@ import { listAdminNodes } from "./db";
 import { deleteDNSRecord, upsertDNSRecord } from "./dns";
 import { getDNSSettings, DNSSettings } from "./dns-settings";
 import { getBooleanProjectSetting, getStringProjectSetting } from "./project-settings";
-import { getRuntimeSecret, setRuntimeSecret, generateRuntimeSecretValue } from "./runtime-secrets";
+import { getRuntimeSecret, readRuntimeSecretStrict, setRuntimeSecret, generateRuntimeSecretValue } from "./runtime-secrets";
 import { storeNodeCertificateBundle, activeManagedCertificateBundles, findCertificateBundleForDomain } from "./certificates";
 import { acquireTaskLock, releaseTaskLock } from "./task-lock";
 import { FlattenedSign, importJWK } from "jose";
@@ -19,6 +19,7 @@ const ZEROSSL_EAB_ENDPOINT = "https://api.zerossl.com/acme/eab-credentials-email
 interface ACMEDirectory {
   newNonce: string;
   newAccount: string;
+  keyChange?: string;
   newOrder: string;
   meta?: {
     externalAccountRequired?: boolean;
@@ -490,8 +491,92 @@ export function managedCertificateDomains(settings: DNSSettings): string[] {
   return Array.from(bases).sort().map((domain) => `*.${domain}`);
 }
 
+// Keep the candidate until both the CA and local storage agree. A timeout
+// after keyChange can mean success; never register a different account on retry.
+const rolloverKey = "_acme_rollover";
+
+export async function rolloverAccount(env: Env, fetcher: typeof fetch = fetch) {
+  const db = env.DB!;
+  if (await loadPendingOrder(db)) return { status: "order_pending" };
+  const old = await readRuntimeSecretStrict(db, "ACME_ACCOUNT_JWK");
+  if (old.dbError) throw new Error("account_read_failed");
+  if (!old.value) return { status: "no_account" };
+  const original = JSON.parse(old.value) as JsonWebKey;
+  if (original.crv === "P-384") return { status: "current" };
+  if (original.crv !== "P-256") return { status: "unsupported" };
+  const directoryURL = await getStringProjectSetting(db, "ACME_DIRECTORY_URL") || DEFAULT_DIRECTORY_URL;
+  const response = await fetchACMEDirectory(fetcher, directoryURL);
+  if (!response.ok) throw new Error("directory_unavailable");
+  const directory = await response.json() as ACMEDirectory;
+  const url = directory.keyChange;
+  if (!url || !url.startsWith("https://")) return { status: "unsupported" };
+  function client(jwk: JsonWebKey): ACMEClient {
+    const { kty, crv, x, y } = jwk;
+    return { directory, fetcher, account: { jwk, publicJWK: { kty, crv, x, y } } };
+  }
+  async function lookup(c: ACMEClient) {
+    try {
+      const result = await acmeRequest(c, directory.newAccount, { onlyReturnExisting: true }, true);
+      const kid = result.headers.get("location");
+      if (!kid || result.status !== 200) throw new Error("account_not_confirmed");
+      return kid;
+    } catch (error) {
+      if (error instanceof ACMERequestError &&
+          (error.problem as { type?: string } | undefined)?.type === "urn:ietf:params:acme:error:accountDoesNotExist") return null;
+      throw error;
+    }
+  }
+  const prior = client(original);
+  const saved = await db.prepare("SELECT value FROM runtime_secrets WHERE key = ?").bind(rolloverKey).first<{value: string}>();
+  const staged: { url: string; kid: string; oldX: string; key: string } | undefined = saved && JSON.parse(saved.value);
+  if (staged && (staged.url !== url || staged.oldX !== original.x)) return { status: "account_changed" };
+  const kid = staged?.kid ?? await lookup(prior);
+  if (!kid) return { status: "account_missing" };
+  const key = staged?.key ?? await generateRuntimeSecretValue("ACME_ACCOUNT_JWK");
+  const candidate = client(JSON.parse(key));
+  const now = Math.floor(Date.now()/1000);
+  if (!staged) {
+    await db.prepare("INSERT INTO runtime_secrets (key,value,updated_at) VALUES (?,?,?)")
+      .bind(rolloverKey, JSON.stringify({ url, kid, oldX: original.x, key }), now).run();
+  }
+  const recovered = staged && await lookup(candidate);
+  if (recovered && recovered !== kid) return { status: "account_changed" };
+  if (!recovered) {
+    if (staged && await lookup(prior) !== kid) return { status: "account_changed" };
+    prior.account.kid = kid;
+    // RFC 8555 §7.3.5: sign the inner JWS with the new key, outer with the old.
+    const protectedPart = base64URLString(JSON.stringify({ alg: "ES384", jwk: candidate.account.publicJWK, url }));
+    const payload = base64URLString(JSON.stringify({ account: kid, oldKey: prior.account.publicJWK }));
+    const signature = await signAccountJWS(candidate.account.jwk, `${protectedPart}.${payload}`);
+    try {
+      await acmeRequest(prior, url, { protected: protectedPart, payload, signature }, false);
+    } catch (err) {
+      // Only discard the candidate after a definitive rejection and a fresh
+      // confirmation of the old key. A timeout can hide a successful change.
+      if (err instanceof ACMERequestError && [400, 403].includes(err.status) && await lookup(prior) === kid) {
+        await db.prepare("DELETE FROM runtime_secrets WHERE key = ? AND json_extract(value,'$.key') = ?")
+          .bind(rolloverKey, key).run();
+        return { status: "account_rejected" };
+      }
+      throw err;
+    }
+    if (await lookup(candidate) !== kid) return { status: "account_unconfirmed" };
+  }
+  const [update] = await db.batch([
+    db.prepare("UPDATE runtime_secrets SET value = ?, updated_at = ? WHERE key = 'ACME_ACCOUNT_JWK' AND value = ?")
+      .bind(key,now,old.value),
+    db.prepare("DELETE FROM runtime_secrets WHERE key = ? AND EXISTS (SELECT 1 FROM runtime_secrets WHERE key = 'ACME_ACCOUNT_JWK' AND value = ?)").bind(rolloverKey,key),
+  ]);
+  return { status: update.meta.changes ? "applied" : "account_changed" };
+}
+
 async function newACMEClient(env: Env, directoryURL: string, fetcher: typeof fetch): Promise<ACMEClient> {
-  let accountJWK = await getRuntimeSecret(env.DB, "ACME_ACCOUNT_JWK");
+  if (await env.DB?.prepare("SELECT key FROM runtime_secrets WHERE key = ?").bind(rolloverKey).first()) {
+    throw new Error("finish_account_rollover_first");
+  }
+  const account = await readRuntimeSecretStrict(env.DB, "ACME_ACCOUNT_JWK");
+  if (account.dbError) throw new ServiceConfigError("ACME_ACCOUNT_JWK");
+  let accountJWK = account.value;
   if (!accountJWK) {
     if (!env.DB) throw new ServiceConfigError("DB");
     accountJWK = await generateRuntimeSecretValue("ACME_ACCOUNT_JWK");
@@ -523,7 +608,18 @@ async function ensureACMEAccount(client: ACMEClient, email: string | undefined):
   if (client.eab) {
     payload.externalAccountBinding = await externalAccountBinding(client, client.directory.newAccount);
   } else if (client.directory.meta?.externalAccountRequired === true) {
-    throw new ServiceConfigError("ACME_EAB_HMAC_KEY");
+    // EAB binds a new account. A registered key can recover its existing
+    // account without generating another credential or accepting new terms.
+    try {
+      const existing = await acmeRequest(client, client.directory.newAccount, { onlyReturnExisting: true }, true);
+      const kid = existing.headers.get("location");
+      if (!kid || existing.status !== 200) throw new Error("account_not_confirmed");
+      client.account.kid = kid;
+      return;
+    } catch (error) {
+      if (error instanceof ACMERequestError && error.status === 400) throw new ServiceConfigError("ACME_EAB_HMAC_KEY");
+      throw error;
+    }
   }
   const response = await acmeRequest(client, client.directory.newAccount, payload, true);
   const kid = response.headers.get("location");
@@ -581,14 +677,14 @@ async function acmePost<T>(client: ACMEClient, url: string, payload: unknown, re
 async function acmeRequest(client: ACMEClient, url: string, payload: unknown, useJWK: boolean): Promise<Response> {
   const nonce = client.nonce || await newNonce(client);
   const protectedHeader: Record<string, unknown> = {
-    alg: "ES256",
+    alg: client.account.jwk.crv === "P-384" ? "ES384" : "ES256",
     nonce,
     url,
     ...(useJWK ? { jwk: client.account.publicJWK } : { kid: client.account.kid }),
   };
   const protectedPart = base64URLString(JSON.stringify(protectedHeader));
   const payloadPart = payload === null ? "" : base64URLString(JSON.stringify(payload));
-  const signature = await signES256(client.account.jwk, `${protectedPart}.${payloadPart}`);
+  const signature = await signAccountJWS(client.account.jwk, `${protectedPart}.${payloadPart}`);
   const response = await callFetch(client.fetcher, url, {
     method: "POST",
     headers: { "content-type": "application/jose+json" },
@@ -644,14 +740,15 @@ async function jwkThumbprint(jwk: JsonWebKey): Promise<string> {
   return base64URLBytes(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y })))));
 }
 
-async function signES256(jwk: JsonWebKey, signingInput: string): Promise<string> {
-  const key = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
-  const signature = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, new TextEncoder().encode(signingInput)));
+async function signAccountJWS(jwk: JsonWebKey, signingInput: string): Promise<string> {
+  if (jwk.crv !== "P-384" && jwk.crv !== "P-256") throw new Error("unsupported_acme_curve");
+  const key = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: jwk.crv }, false, ["sign"]);
+  const signature = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: jwk.crv === "P-384" ? "SHA-384" : "SHA-256" }, key, new TextEncoder().encode(signingInput)));
   return base64URLBytes(signature);
 }
 
 async function createCSR(domains: string[]): Promise<{ csrDERBase64URL: string; privateKeyPEM: string }> {
-  const keyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const keyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-384" }, true, ["sign", "verify"]);
   const privateKey = "privateKey" in keyPair ? keyPair.privateKey : keyPair;
   const publicKey = "publicKey" in keyPair ? keyPair.publicKey : keyPair;
   const spki = new Uint8Array(await crypto.subtle.exportKey("spki", publicKey));
@@ -667,8 +764,8 @@ async function createCSR(domains: string[]): Promise<{ csrDERBase64URL: string; 
     derContext0(derSeq(derOID("1.2.840.113549.1.9.14"), derSet(derSeq(derExtensionSAN(domains))))),
   );
   const criBuffer = cri.buffer.slice(cri.byteOffset, cri.byteOffset + cri.byteLength) as ArrayBuffer;
-  const rawSig = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, privateKey, criBuffer));
-  const csr = derSeq(cri, derSeq(derOID("1.2.840.10045.4.3.2")), derBitString(ecdsaRawToDER(rawSig)));
+  const rawSig = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-384" }, privateKey, criBuffer));
+  const csr = derSeq(cri, derSeq(derOID("1.2.840.10045.4.3.3")), derBitString(ecdsaRawToDER(rawSig)));
   return {
     csrDERBase64URL: base64URLBytes(csr),
     privateKeyPEM: pem("PRIVATE KEY", pkcs8),

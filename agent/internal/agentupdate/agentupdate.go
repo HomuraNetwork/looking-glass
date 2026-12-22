@@ -15,7 +15,7 @@ package agentupdate
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -32,6 +32,7 @@ import (
 
 	"hlg/internal/config"
 	"hlg/internal/keyset"
+	"hlg/internal/signing"
 )
 
 var (
@@ -79,7 +80,7 @@ func SigningInput(d Descriptor) string {
 // VerifyDescriptor checks a descriptor against the expected node, the current
 // time, and the trusted config_verify public key. It is pure so it can be
 // tested without a controller.
-func VerifyDescriptor(d Descriptor, nodeID string, now time.Time, configKey ed25519.PublicKey) error {
+func VerifyDescriptor(d Descriptor, nodeID string, now time.Time, configKey crypto.PublicKey) error {
 	if nodeID == "" || d.NodeID != nodeID {
 		return ErrDescriptorNode
 	}
@@ -99,10 +100,10 @@ func VerifyDescriptor(d Descriptor, nodeID string, now time.Time, configKey ed25
 		return ErrDescriptorSignature
 	}
 	signature, err := base64.RawURLEncoding.DecodeString(d.Signature)
-	if err != nil || len(signature) != ed25519.SignatureSize {
+	if err != nil {
 		return ErrDescriptorSignature
 	}
-	if !ed25519.Verify(configKey, []byte(input), signature) {
+	if !signing.Verify(configKey, []byte(input), signature) {
 		return ErrDescriptorSignature
 	}
 	return nil
@@ -110,7 +111,7 @@ func VerifyDescriptor(d Descriptor, nodeID string, now time.Time, configKey ed25
 
 // ConfigVerifyKey extracts the config_verify key named by the descriptor from a
 // signed config bundle's keyset.
-func ConfigVerifyKey(bundle config.SignedBundle, kid string) (ed25519.PublicKey, error) {
+func ConfigVerifyKey(bundle config.SignedBundle, kid string) (crypto.PublicKey, error) {
 	ks, err := keyset.New(bundle.Keyset)
 	if err != nil {
 		return nil, err

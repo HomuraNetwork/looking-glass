@@ -1,13 +1,13 @@
 package keyset
 
 import (
-	"crypto/ed25519"
-	"encoding/base64"
+	"crypto"
 	"errors"
 	"fmt"
 	"sync"
 
 	"hlg/internal/config"
+	"hlg/internal/signing"
 )
 
 var (
@@ -23,7 +23,7 @@ type Keyset struct {
 
 type entry struct {
 	use string
-	key ed25519.PublicKey
+	key crypto.PublicKey
 }
 
 func New(keys []config.Key) (*Keyset, error) {
@@ -38,22 +38,16 @@ func (ks *Keyset) Add(keys []config.Key) error {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
 	for _, item := range keys {
-		if item.Alg != "Ed25519" {
-			return fmt.Errorf("%w: unsupported alg %q", ErrBadKey, item.Alg)
-		}
-		raw, err := base64.RawURLEncoding.DecodeString(item.PublicKey)
+		key, err := signing.ParsePublicKey(item.Alg, item.PublicKey)
 		if err != nil {
 			return fmt.Errorf("%w: %s", ErrBadKey, item.KID)
 		}
-		if len(raw) != ed25519.PublicKeySize {
-			return fmt.Errorf("%w: %s", ErrBadKey, item.KID)
-		}
-		ks.keys[item.KID] = entry{use: item.Use, key: ed25519.PublicKey(raw)}
+		ks.keys[item.KID] = entry{use: item.Use, key: key}
 	}
 	return nil
 }
 
-func (ks *Keyset) PublicKey(kid, use string) (ed25519.PublicKey, error) {
+func (ks *Keyset) PublicKey(kid, use string) (crypto.PublicKey, error) {
 	ks.mu.RLock()
 	defer ks.mu.RUnlock()
 	found, ok := ks.keys[kid]
@@ -63,5 +57,17 @@ func (ks *Keyset) PublicKey(kid, use string) (ed25519.PublicKey, error) {
 	if found.use != use {
 		return nil, ErrWrongUse
 	}
-	return append(ed25519.PublicKey(nil), found.key...), nil
+	return found.key, nil
+}
+
+// Replace publishes a complete verified set in one step for both admin and public handlers.
+func (ks *Keyset) Replace(keys []config.Key) error {
+	next, err := New(keys)
+	if err != nil {
+		return err
+	}
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	ks.keys = next.keys
+	return nil
 }

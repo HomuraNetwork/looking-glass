@@ -36,6 +36,9 @@ export const DEFAULT_PUBLIC_NAV_ITEMS: PublicNavItem[] = [
 
 export const PROJECT_SETTING_DEFINITIONS = [
   { key: "CLOUDFLARE_ZONE_ID", label: "Cloudflare Zone ID", type: "string" },
+  { key: "CHALLENGE_PROVIDER", label: "Challenge provider", type: "string", defaultValue: "turnstile" },
+  { key: "HCAPTCHA_SITE_KEY", label: "hCaptcha Site Key", type: "string" },
+  { key: "RECAPTCHA_SITE_KEY", label: "reCAPTCHA v2 Site Key", type: "string" },
   { key: "TURNSTILE_SITE_KEY", label: "Turnstile Site Key", type: "string" },
   { key: "TURNSTILE_ENFORCED", label: "Enforce Turnstile (fail closed without secret)", type: "boolean", defaultValue: false },
   { key: "LG_BLOCK_PRIVATE_IPS", label: "Block Private IPs", type: "boolean", defaultValue: true },
@@ -238,6 +241,9 @@ function normalizeProjectSettingValue(key: ProjectSettingKey, value: unknown): s
   if (definition.type === "json") return normalizeJSONSettingValue(key, value);
   if (typeof value !== "string") throw new Error("invalid_setting_value");
   const normalized = value.trim();
+  if (key === "CHALLENGE_PROVIDER" && !["turnstile", "hcaptcha", "recaptcha"].includes(normalized)) {
+    throw new Error("invalid_challenge_provider");
+  }
   if (key === "AGENT_BINARY_NAME" || key === "AGENT_SERVICE_NAME" || key === "AGENT_RUN_USER") return normalizeAgentUnitSetting(normalized);
   if (key === "AGENT_INSTALL_DIR") return normalizeAgentInstallDir(normalized);
   const emptyAllowed =

@@ -1,7 +1,7 @@
 import type { Env } from "./config";
 import { parseIPv4, parseIPv6Bytes } from "./ip-guard";
 import { getRuntimeJWK } from "./runtime-secrets";
-import { base64URLToBytes, kidFromJWK, signCompact } from "./signing";
+import { base64URLToBytes, kidFromJWK, signCompact, verifyBytes } from "./signing";
 
 /** Live terminal session token TTL: one verification covers 30 minutes. */
 export const LIVE_SESSION_TTL_SECONDS = 1800;
@@ -39,7 +39,7 @@ export async function signLiveSessionToken(input: { node: string; clientIP: stri
 }
 
 /**
- * Verifies a browser live-session token with the same Ed25519 key used for job
+ * Verifies a browser live-session token with the same signing key used for job
  * tokens. `relaxed` binding matches on an IPv4 /24 or IPv6 /48 prefix, mirroring
  * the agent's ipAllowed policy (agent/internal/token/verify.go) so a mobile
  * client whose address rotates inside its ISP prefix keeps its session.
@@ -61,24 +61,7 @@ export async function verifyLiveSessionToken(input: {
     return { error: "malformed_token" };
   }
   const jwk = await getRuntimeJWK(input.env.DB, "LG_TOKEN_SIGN_JWK");
-  const verifyKey = await crypto.subtle.importKey(
-    "jwk",
-    { kty: jwk.kty, crv: jwk.crv, x: jwk.x },
-    { name: "Ed25519" } as AlgorithmIdentifier,
-    false,
-    ["verify"],
-  );
-  let ok: boolean;
-  try {
-    ok = await crypto.subtle.verify(
-      { name: "Ed25519" } as AlgorithmIdentifier,
-      verifyKey,
-      signature as unknown as BufferSource,
-      payload as unknown as BufferSource,
-    );
-  } catch {
-    return { error: "bad_signature" };
-  }
+  const ok = await verifyBytes(payload, signature, jwk).catch(() => false);
   if (!ok) return { error: "bad_signature" };
 
   let claims: LiveSessionClaims;
