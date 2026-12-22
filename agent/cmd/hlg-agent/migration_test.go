@@ -43,3 +43,29 @@ func TestLiveKeyReplacement(t *testing.T) {
 		t.Fatal("retired key still trusted")
 	}
 }
+
+func TestLivePolicyReload(t *testing.T) {
+	active := &config.SignedBundle{NodeID: "a", Domain: "a.example", Version: 1}
+	runner := &syncRunner{cfg: config.Config{RemoteBundle: active}}
+	var published config.Config
+	runner.loadSettings = func(b *config.SignedBundle) (config.Config, error) {
+		return config.Config{DynamicIP: b.DynamicIP, Features: b.Features, Limits: b.Limits}, nil
+	}
+	runner.publish = func(next config.Config) { published = next }
+	next := *active
+	next.DynamicIP = true
+	next.Features = map[string]bool{"ping": true}
+	next.Limits.JobTimeoutSec = 22
+	next.Limits.IperfPortMin = 32000
+	next.Version++
+	if ok, err := runner.applyLiveConfig(active, &next); err != nil || !ok || !published.DynamicIP || !published.Features["ping"] || published.Limits.JobTimeoutSec != 22 || runner.runningBundle() != &next {
+		t.Fatal("new policy did not reach handlers")
+	}
+	staged := next
+	staged.Domain = "b.example"
+	staged.Version++
+	staged.Features = map[string]bool{"mtr": true}
+	if ok, err := runner.applyLiveConfig(&next, &staged); err != nil || ok || published.RemoteBundle != &next || runner.runningBundle() != &next {
+		t.Fatal("domain change partially published")
+	}
+}

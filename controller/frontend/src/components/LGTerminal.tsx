@@ -13,7 +13,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { ChallengeGate, type ChallengeGateHandle } from "@/components/ChallengeGate";
+import { ChallengeGate, type ChallengeGateHandle, type ChallengeProvider } from "@/components/ChallengeGate";
 import type { PublicNode } from "@/lib/api";
 import { buildLiveWSURL, requestLiveSession } from "@/lib/api";
 import { hasAnsi, parseAnsi, stripAnsi } from "@/lib/ansi";
@@ -25,6 +25,8 @@ interface Props {
   node?: PublicNode;
   debugEnabled?: boolean;
   onDebug?: (line: string) => void;
+  challengeProvider?: ChallengeProvider;
+  challengeRequired?: boolean;
   challengeSiteKey?: string;
 }
 
@@ -287,7 +289,7 @@ function fillMtrGaps(lines: TerminalLine[], hop: number): TerminalLine[] {
   return filled;
 }
 
-export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabled = true, onDebug, challengeSiteKey = "" }: Props) {
+export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabled = true, onDebug, challengeProvider, challengeRequired, challengeSiteKey = "" }: Props) {
   const [target, setTarget] = useState("");
   const tools = ["ping", "mtr", "traceroute", "nexttrace"].filter((name) => node?.features?.includes(name) ?? true);
   const [preferredTool, setTool] = useState("ping");
@@ -318,7 +320,7 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
   const trimmedTarget = target.trim();
   const isTargetInvalid = trimmedTarget.length > 0 && !isValidTarget(trimmedTarget);
   const busy = isResolvingDNS || isRequestingSession || isOpeningSocket;
-  const runDisabled = !node || node.maintenance || !tool || busy || connected || isTargetInvalid || (challengeVisible && !!challengeSiteKey);
+  const runDisabled = !node || node.maintenance || !tool || busy || connected || isTargetInvalid || challengeVisible;
 
   const stickToBottomRef = useRef(true);
   const handleTerminalScroll = () => {
@@ -513,7 +515,7 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
     sessionRequestRef.current = requestID;
     setIsRequestingSession(true);
     try {
-      const next = await requestLiveSession(nodeID, challengeToken || undefined);
+      const next = await requestLiveSession(nodeID, challengeToken || undefined, challengeProvider);
       if (requestID !== sessionRequestRef.current || node?.id !== nodeID) return;
       const state: LiveSessionState = { nodeID, token: next.token, expiresAt: next.expires_at };
       sessionRef.current = state;
@@ -524,8 +526,8 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
       if (requestID !== sessionRequestRef.current || node?.id !== nodeID) return;
       const detail = error instanceof Error ? error.message : "session request failed";
       appendDebug(`live session request failed: ${detail}`);
-      appendStdout(detail === "turnstile_required" ? "verify to continue" : `session error: ${detail}`);
-      setChallengeVisible(true);
+      appendStdout(/^(turnstile|recaptcha|hcaptcha)_required$/.test(detail) ? "verify to continue" : `session error: ${detail}`);
+      setChallengeVisible(Boolean(challengeRequired || challengeSiteKey));
       // Let the widget issue a fresh token for the next attempt.
       challengeRef.current?.reset();
     } finally {
@@ -610,8 +612,8 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
       return;
     }
     if (sessionUsable(sessionRef.current, node.id)) return void openSocket(node.id, (sessionRef.current as LiveSessionState).token, payload);
-    if (challengeSiteKey) {
-      // Turnstile is configured: show the gate first, the auto-run effect
+    if (challengeRequired || challengeSiteKey) {
+      // Show the gate first. The auto-run effect
       // submits the session request once the widget yields a token.
       appendStdout("verify to continue");
       setChallengeVisible(true);
@@ -812,7 +814,7 @@ export const LGTerminal = memo(function LGTerminal({ className, node, debugEnabl
             <ShieldAlert className="size-3.5" />
             Verify to continue
           </span>
-          <ChallengeGate ref={challengeRef} siteKey={challengeSiteKey} onToken={setChallengeToken} />
+          <ChallengeGate provider={challengeProvider} ref={challengeRef} siteKey={challengeSiteKey} onToken={setChallengeToken} />
           <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setChallengeVisible(false)}>
             Cancel
           </Button>

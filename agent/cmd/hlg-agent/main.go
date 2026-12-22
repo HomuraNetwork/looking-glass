@@ -618,19 +618,23 @@ func main() {
 		Keyset:     ks,
 		NonceCache: token.NewNonceCache(token.DefaultNonceCacheCapacity, token.DefaultNonceCacheTTL),
 	})
-	iperfManager := iperf.NewManager(iperf.Config{
-		Host:        cfg.Domain,
-		PortMin:     cfg.Limits.IperfPortMin,
-		PortMax:     cfg.Limits.IperfPortMax,
-		TTL:         time.Duration(cfg.Limits.IperfTTLSeconds) * time.Second,
-		ActiveLimit: cfg.Limits.IperfActiveSessions,
-		MaxDuration: cfg.Limits.IperfMaxDuration,
-		MaxParallel: cfg.Limits.IperfMaxParallel,
-		MaxRuns:     cfg.Limits.IperfMaxRuns,
-		RunBudget:   cfg.Limits.IperfRunBudget,
-		DebugOutput: cfg.IperfDebugOutput,
-		IperfPath:   deps.UsablePath(cfg.Tools, "iperf3"),
-	})
+	iperfSettings := func(cfg config.Config) iperf.Config {
+		return iperf.Config{
+			Disabled:    !cfg.Features["iperf3"],
+			Host:        cfg.Domain,
+			PortMin:     cfg.Limits.IperfPortMin,
+			PortMax:     cfg.Limits.IperfPortMax,
+			TTL:         time.Duration(cfg.Limits.IperfTTLSeconds) * time.Second,
+			ActiveLimit: cfg.Limits.IperfActiveSessions,
+			MaxDuration: cfg.Limits.IperfMaxDuration,
+			MaxParallel: cfg.Limits.IperfMaxParallel,
+			MaxRuns:     cfg.Limits.IperfMaxRuns,
+			RunBudget:   cfg.Limits.IperfRunBudget,
+			DebugOutput: cfg.IperfDebugOutput,
+			IperfPath:   deps.UsablePath(cfg.Tools, "iperf3"),
+		}
+	}
+	iperfManager := iperf.NewManager(iperfSettings(cfg))
 	handler := server.NewControlHandler(server.ControlOptions{
 		PrepareKeys:   syncRunner.prepareKeys,
 		RunningBundle: syncRunner.runningBundle,
@@ -642,40 +646,62 @@ func main() {
 			return syncRunner.run(reloadCtx)
 		},
 	})
-	verifier := token.NewVerifier(token.VerifierConfig{
-		NodeID:               cfg.NodeID,
-		Keyset:               ks,
-		AllowedDownloadSizes: cfg.Limits.AllowedDownloadSizes,
-		AllowedTools:         []string{"ping", "mtr", "traceroute", "nexttrace"},
-		IPv4Prefix:           cfg.Limits.TokenIPv4Prefix,
-		IPv6Prefix:           cfg.Limits.TokenIPv6Prefix,
-		NonceCache:           token.NewNonceCache(token.DefaultNonceCacheCapacity, token.DefaultNonceCacheTTL),
-	})
-	public := server.NewPublicHandler(server.PublicOptions{
-		NodeID:              cfg.NodeID,
-		Domain:              cfg.Domain,
-		Features:            enabledFeatures(cfg.Features),
-		HasIPv4:             cfg.PublicIPv4 != "",
-		HasIPv6:             cfg.PublicIPv6 != "",
-		PublicIPv4:          cfg.PublicIPv4,
-		PublicIPv6:          cfg.PublicIPv6,
-		PublicIPv4Provider:  publicIPs.IPv4,
-		PublicIPv6Provider:  publicIPs.IPv6,
-		Verifier:            verifier,
-		DownloadReporter:    newDownloadReporter(cfg.Controller, cfg.NodeToken, cfg.NodeID),
-		AllowedOrigin:       cfg.FrontendOrigin,
-		DownloadConcurrency: cfg.Limits.DownloadConcurrency,
-		DownloadBudget: download.NewBudget(download.BudgetLimits{
+	nonces := token.NewNonceCache(token.DefaultNonceCacheCapacity, token.DefaultNonceCacheTTL)
+	budgetSettings := func(cfg config.Config) download.BudgetLimits {
+		return download.BudgetLimits{
 			Window:              downloadTokenWindow,
 			MaxRequestsPerToken: cfg.Limits.DownloadMaxRequestsPerToken,
 			MaxBytesMultiplier:  int64(cfg.Limits.DownloadMaxBytesMultiplier),
-		}),
-		JobConcurrencyPerIP: cfg.Limits.JobConcurrencyPerIP,
-		JobTimeoutSec:       cfg.Limits.JobTimeoutSec,
-		JobMaxOutputBytes:   int64(cfg.Limits.JobMaxOutputBytes),
-		GuardPrivateIP:      cfg.Limits.GuardPrivateIP,
-		JobTools:            cfg.Tools,
-	})
+		}
+	}
+	budget := download.NewBudget(budgetSettings(cfg))
+	publicSettings := func(cfg config.Config) server.PublicOptions {
+		var tools []string
+		for _, tool := range []string{"ping", "mtr", "traceroute", "nexttrace"} {
+			if cfg.Features[tool] {
+				tools = append(tools, tool)
+			}
+		}
+		verifier := token.NewVerifier(token.VerifierConfig{
+			NodeID:               cfg.NodeID,
+			Keyset:               ks,
+			AllowedDownloadSizes: cfg.Limits.AllowedDownloadSizes,
+			AllowedTools:         tools,
+			IPv4Prefix:           cfg.Limits.TokenIPv4Prefix,
+			IPv6Prefix:           cfg.Limits.TokenIPv6Prefix,
+			NonceCache:           nonces,
+		})
+		return server.PublicOptions{
+			NodeID:              cfg.NodeID,
+			Domain:              cfg.Domain,
+			Features:            enabledFeatures(cfg.Features),
+			HasIPv4:             cfg.PublicIPv4 != "",
+			HasIPv6:             cfg.PublicIPv6 != "",
+			PublicIPv4:          cfg.PublicIPv4,
+			PublicIPv6:          cfg.PublicIPv6,
+			PublicIPv4Provider:  publicIPs.IPv4,
+			PublicIPv6Provider:  publicIPs.IPv6,
+			Verifier:            verifier,
+			DownloadReporter:    newDownloadReporter(cfg.Controller, cfg.NodeToken, cfg.NodeID),
+			AllowedOrigin:       cfg.FrontendOrigin,
+			DownloadConcurrency: cfg.Limits.DownloadConcurrency,
+			DownloadBudget:      budget,
+			JobConcurrencyPerIP: cfg.Limits.JobConcurrencyPerIP,
+			JobTimeoutSec:       cfg.Limits.JobTimeoutSec,
+			JobMaxOutputBytes:   int64(cfg.Limits.JobMaxOutputBytes),
+			GuardPrivateIP:      cfg.Limits.GuardPrivateIP,
+			JobTools:            cfg.Tools,
+		}
+	}
+	public, reloadPublic := server.NewReloadablePublicHandler(publicSettings(cfg))
+	syncRunner.loadSettings = func(next *config.SignedBundle) (config.Config, error) {
+		return config.Load(config.LoadOptions{File: configFile, Flags: flagValues, Bundle: next})
+	}
+	syncRunner.publish = func(next config.Config) {
+		budget.SetLimits(budgetSettings(next))
+		iperfManager.Reload(iperfSettings(next))
+		reloadPublic(publicSettings(next))
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/_lg/control/", handler)
 	mux.Handle("/", public)
@@ -901,6 +927,8 @@ func syncInterval(cfg config.Config, store certstore.Store) time.Duration {
 // syncRunner owns the controller-sync state so both the periodic loop and
 // controller-triggered reload requests can drive it.
 type syncRunner struct {
+	loadSettings func(*config.SignedBundle) (config.Config, error)
+	publish      func(config.Config)
 	keys         *keyset.Keyset
 	mu           sync.Mutex
 	cfg          config.Config
@@ -952,27 +980,39 @@ func (s *syncRunner) run(ctx context.Context) error {
 	return err
 }
 
-// The caller holds s.mu. Public IPs have already been refreshed. The
-// verification keys can be replaced live, but handler settings cannot.
+// The caller holds s.mu. Domain changes also affect TLS and listener setup.
+// Check all restart-only fields before publishing any part of a revision.
 func (s *syncRunner) applyLiveConfig(active, bundle *config.SignedBundle) (bool, error) {
-	if !sameServingConfig(active, bundle) {
-		candidate := *active
-		candidate.Keyset, candidate.ConfigKID = bundle.Keyset, bundle.ConfigKID
-		if s.keys == nil || !sameServingConfig(&candidate, bundle) {
+	if active.NodeID != bundle.NodeID || active.Domain != bundle.Domain {
+		return false, nil
+	}
+	next := s.cfg
+	policyChanged := active.DynamicIP != bundle.DynamicIP || !reflect.DeepEqual(active.Features, bundle.Features) ||
+		!reflect.DeepEqual(active.Limits, bundle.Limits)
+	if policyChanged {
+		if s.loadSettings == nil || s.publish == nil {
+			return false, nil
+		}
+		effective, err := s.loadSettings(bundle)
+		if err != nil {
+			return false, err
+		}
+		next.Features, next.DynamicIP, next.Limits = effective.Features, effective.DynamicIP, effective.Limits
+	}
+	if active.ConfigKID != bundle.ConfigKID || !reflect.DeepEqual(active.Keyset, bundle.Keyset) {
+		if s.keys == nil {
 			return false, nil
 		}
 		if err := s.keys.Replace(bundle.Keyset); err != nil {
 			return false, err
 		}
 	}
-	s.cfg.RemoteBundle = bundle
+	next.RemoteBundle = bundle
+	if policyChanged {
+		s.publish(next)
+	}
+	s.cfg = next
 	return true, nil
-}
-
-func sameServingConfig(a, b *config.SignedBundle) bool {
-	return a.NodeID == b.NodeID && a.Domain == b.Domain && a.DynamicIP == b.DynamicIP &&
-		a.ConfigKID == b.ConfigKID && reflect.DeepEqual(a.Keyset, b.Keyset) &&
-		reflect.DeepEqual(a.Features, b.Features) && reflect.DeepEqual(a.Limits, b.Limits)
 }
 
 func startControllerSync(ctx context.Context, runner *syncRunner, startup config.Config) {

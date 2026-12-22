@@ -53,8 +53,20 @@ The Controller provides an `/admin` panel for:
 - Viewing node availability, heartbeats, and versions
 - Configuring the site name, logo, theme, navigation, and footer
 - Managing Agent TLS certificates
-- Configuring Cloudflare Turnstile and private-address probe protection
+- Configuring Cloudflare Turnstile, hCaptcha or Google reCAPTCHA v2 and private-address probe protection
 - Enabling TOTP two-factor authentication for administrators
+
+### Bot verification
+
+Under **System config → Challenge**, choose Turnstile, hCaptcha or reCAPTCHA v2 (checkbox). Configure the public Looking Glass hostname with the provider. Save its site key and secret, then select **Use this provider** when switching. Each provider has separate credentials. Reload the public page after switching. The Controller verifies tokens for diagnostics, downloads and iPerf3. Only the selected widget loads when needed.
+
+Existing Turnstile settings still work. A fresh installation without credentials allows requests without a widget. Explicitly selected providers require working credentials. A failed verification or a database read error blocks new protected requests.
+
+### Applying configuration
+
+Saving a node triggers an immediate pull. With an updated Agent, feature switches, dynamic IP mode, signing keys, download limits, diagnostic limits and iPerf3 settings apply to new requests without restarting the process. Reloads preserve active sessions, download usage and replay protection. The health endpoint remains available. Local file, environment and CLI settings retain their startup precedence.
+
+For **config pending** on a previously seen Agent, choose **Sync now** to retry. Only the running revision confirms success. A changed node domain requires an Agent restart. Older Agents can also report **restart required** for settings they cannot reload. Process-level changes such as the bind address still require a restart.
 
 ---
 
@@ -301,7 +313,7 @@ Then:
 
 1. Initialize the database and create the first administrator
 2. Configure site information and signing keys
-3. Configure node domains, Turnstile, certificates, and security options as needed
+3. Configure node domains, bot verification, certificates, and security options as needed
 4. Create an Agent node under node management
 5. Run the generated one-time installation command on the target server
 

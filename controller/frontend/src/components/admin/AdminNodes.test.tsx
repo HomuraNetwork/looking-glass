@@ -10,6 +10,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
   return {
     ...actual,
     checkAdminNode: checkAdminNodeMock,
+    syncAdminNode: vi.fn(),
     // The component imports these; give inert implementations so rendering
     // does not hit the network. None are exercised by this test.
     upsertAdminNode: vi.fn(),
@@ -20,7 +21,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
 });
 
 import { AdminNodes, formatNodeTime, type DNSConfig } from "./AdminNodes";
-import { upsertAdminNode, upsertAdminNodeDNS, type AdminNode } from "@/lib/api";
+import { syncAdminNode, upsertAdminNode, upsertAdminNodeDNS, type AdminNode } from "@/lib/api";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -102,6 +103,21 @@ describe("AdminNodes check refresh", () => {  let root: Root | null = null;
     expect(await render(2, 3)).toContain("config pending");
     expect(await render(2, 4)).toContain("restart required");
     expect(await render(4, 4)).not.toMatch(/restart required|config pending/);
+  });
+
+  it("retries an unconfirmed revision using the internal id and refreshes the node", async () => {
+    vi.mocked(syncAdminNode).mockResolvedValueOnce({ status: "pending" });
+    const refresh = vi.fn();
+    const saved = vi.fn();
+    await act(async () => root!.render(createElement(AdminNodes, {
+      nodes: [node({ internal_id: "internal", config_version: 4, config_applied_version: 3, last_seen_at: 10 })],
+      dnsConfig, onDNSConfig: vi.fn(), onSaved: saved, onError: vi.fn(), onRefresh: refresh, busy: "", setBusy: vi.fn(),
+    })));
+    const button = Array.from(container!.querySelectorAll("button")).find(el => el.textContent === "Sync now");
+    await act(async () => button!.click());
+    expect(syncAdminNode).toHaveBeenCalledWith("internal");
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(saved).toHaveBeenCalledWith(expect.stringContaining("awaiting confirmation"));
   });
 
   it("reports a saved node before DNS and waits for confirmation before replacing a record", async () => {

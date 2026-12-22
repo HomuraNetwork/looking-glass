@@ -8,6 +8,8 @@ export const RUNTIME_SECRET_DEFINITIONS = [
   { key: "ACME_ACCOUNT_JWK", label: "ACME Account JWK", can_generate: true, format: "acme_jwk" },
   { key: "ACME_EAB_HMAC_KEY", label: "ACME EAB HMAC Key", can_generate: false, format: "string" },
   { key: "CLOUDFLARE_DNSUPDATE_API_KEY", label: "Cloudflare DNS Token", can_generate: false, format: "string" },
+  { key: "HCAPTCHA_SECRET_KEY", label: "hCaptcha Secret Key", can_generate: false, format: "string" },
+  { key: "RECAPTCHA_SECRET_KEY", label: "reCAPTCHA v2 Secret Key", can_generate: false, format: "string" },
   { key: "TURNSTILE_SECRET_KEY", label: "Turnstile Secret Key", can_generate: false, format: "string" },
 ] as const satisfies ReadonlyArray<{
   key: string;

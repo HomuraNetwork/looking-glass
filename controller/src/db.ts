@@ -172,6 +172,10 @@ async function findPublicNode(db: SqlDatabase | undefined, key: "id" | "slug", v
   return row ? nodeRowToPublic(row) : null;
 }
 
+const stagedVersion = `(SELECT CAST(info AS INTEGER) FROM node_events WHERE id = 'config_staged:' || nodes.id
+                 AND type = 'config_staged' AND CAST(info AS INTEGER) = nodes.config_version
+                 AND COALESCE(nodes.config_applied_version, 0) < nodes.config_version) AS config_staged_version`;
+
 export async function listAdminNodes(db: SqlDatabase): Promise<AdminNode[]> {
   const result = await db
     .prepare(
@@ -179,9 +183,7 @@ export async function listAdminNodes(db: SqlDatabase): Promise<AdminNode[]> {
               COALESCE(nodes.slug, nodes.id) AS slug,
               description, buy_url, buy_label, bgp_url, profile_id, enabled, hidden,
               maintenance, dynamic_ip, config_version, config_applied_version, display_order, version, build_id, capabilities, nodes.created_at AS created_at, nodes.updated_at AS updated_at, nodes.last_seen_at AS last_seen_at,
-              (SELECT CAST(info AS INTEGER) FROM node_events WHERE id = 'config_staged:' || nodes.id
-                 AND type = 'config_staged' AND CAST(info AS INTEGER) = nodes.config_version
-                 AND COALESCE(nodes.config_applied_version, 0) < nodes.config_version) AS config_staged_version,
+              ${stagedVersion},
               node_profiles.config_json AS profile_config_json
        FROM nodes
        LEFT JOIN node_profiles ON node_profiles.id = COALESCE(nodes.profile_id, 'default')
@@ -207,7 +209,7 @@ async function findAdminNode(db: SqlDatabase | undefined, key: "id" | "slug", va
               COALESCE(nodes.slug, nodes.id) AS slug,
               description, buy_url, buy_label, bgp_url, profile_id, enabled, hidden,
               maintenance, dynamic_ip, config_version, config_applied_version, display_order, version, build_id, capabilities, nodes.created_at AS created_at, nodes.updated_at AS updated_at,
-              node_profiles.config_json AS profile_config_json
+              ${stagedVersion}, node_profiles.config_json AS profile_config_json
        FROM nodes
        LEFT JOIN node_profiles ON node_profiles.id = COALESCE(nodes.profile_id, 'default')
        WHERE ${key === "id" ? "nodes.id" : publicName} = ?

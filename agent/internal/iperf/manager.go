@@ -56,6 +56,7 @@ type Event struct {
 }
 
 type Config struct {
+	Disabled    bool
 	Host        string
 	PortMin     int
 	PortMax     int
@@ -165,6 +166,18 @@ func (h *eventHub) close() {
 }
 
 func NewManager(cfg Config) *Manager {
+	return &Manager{cfg: defaults(cfg), sessions: make(map[string]*Session), reservations: make(map[string]int)}
+}
+
+// Reload affects future reservations. Existing processes retain their ports,
+// run budgets and expiry timers until they drain.
+func (m *Manager) Reload(cfg Config) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cfg = defaults(cfg)
+}
+
+func defaults(cfg Config) Config {
 	if cfg.PortMin == 0 {
 		cfg.PortMin = 30000
 	}
@@ -198,7 +211,7 @@ func NewManager(cfg Config) *Manager {
 	if cfg.ConfirmListen == nil {
 		cfg.ConfirmListen = confirmListen
 	}
-	return &Manager{cfg: cfg, sessions: make(map[string]*Session), reservations: make(map[string]int)}
+	return cfg
 }
 
 func (m *Manager) Open(ctx context.Context, req OpenRequest) (Session, error) {
@@ -209,21 +222,6 @@ func (m *Manager) Open(ctx context.Context, req OpenRequest) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
-	duration := clamp(req.Duration, 1, m.cfg.MaxDuration)
-	parallel := clamp(req.Parallel, 1, m.cfg.MaxParallel)
-	maxRuns := m.cfg.MaxRuns
-	if req.MaxRuns > 0 && req.MaxRuns < maxRuns {
-		maxRuns = req.MaxRuns
-	}
-	runBudget := m.cfg.RunBudget
-	if req.RunBudget > 0 && req.RunBudget < runBudget {
-		runBudget = req.RunBudget
-	}
-	ttl := m.cfg.TTL
-	if req.TTL > 0 && time.Duration(req.TTL)*time.Second < ttl {
-		ttl = time.Duration(req.TTL) * time.Second
-	}
-
 	m.mu.Lock()
 	if session, ok := m.sessions[req.SessionID]; ok {
 		// A reused session whose TTL already elapsed must not be handed back:
@@ -241,18 +239,23 @@ func (m *Manager) Open(ctx context.Context, req OpenRequest) (Session, error) {
 		_ = m.release(req.SessionID, true, "ttl_expired")
 		m.mu.Lock()
 	}
+	cfg := m.cfg
+	if cfg.Disabled {
+		m.mu.Unlock()
+		return Session{}, ErrBadRequest
+	}
 	if _, ok := m.reservations[req.SessionID]; ok {
 		m.mu.Unlock()
 		logging.Infof("iperf open rejected session=%s reason=session_starting", req.SessionID)
 		return Session{}, ErrLimit
 	}
-	if len(m.sessions)+len(m.reservations) >= m.cfg.ActiveLimit {
+	if len(m.sessions)+len(m.reservations) >= cfg.ActiveLimit {
 		active := len(m.sessions)
 		reserved := len(m.reservations)
 		ports := m.activePortsLocked()
 		m.mu.Unlock()
 		logging.Infof("iperf open rejected session=%s reason=active_limit active=%d reserved=%d ports=%v limit=%d",
-			req.SessionID, active, reserved, ports, m.cfg.ActiveLimit)
+			req.SessionID, active, reserved, ports, cfg.ActiveLimit)
 		return Session{}, ErrLimit
 	}
 	port, err := m.pickPortLocked()
@@ -263,10 +266,25 @@ func (m *Manager) Open(ctx context.Context, req OpenRequest) (Session, error) {
 	m.reservations[req.SessionID] = port
 	m.mu.Unlock()
 
+	duration := clamp(req.Duration, 1, cfg.MaxDuration)
+	parallel := clamp(req.Parallel, 1, cfg.MaxParallel)
+	maxRuns := cfg.MaxRuns
+	if req.MaxRuns > 0 && req.MaxRuns < maxRuns {
+		maxRuns = req.MaxRuns
+	}
+	runBudget := cfg.RunBudget
+	if req.RunBudget > 0 && req.RunBudget < runBudget {
+		runBudget = req.RunBudget
+	}
+	ttl := cfg.TTL
+	if req.TTL > 0 && time.Duration(req.TTL)*time.Second < ttl {
+		ttl = time.Duration(req.TTL) * time.Second
+	}
+
 	events := newEventHub()
 	expiresAt := time.Now().Add(ttl)
 	emit := func(event Event) {
-		if event.Type == "debug" && !m.cfg.DebugOutput {
+		if event.Type == "debug" && !cfg.DebugOutput {
 			return
 		}
 		event.SessionID = req.SessionID
@@ -278,13 +296,13 @@ func (m *Manager) Open(ctx context.Context, req OpenRequest) (Session, error) {
 		}
 		events.publish(event)
 	}
-	process, err := m.cfg.StartServer(context.WithoutCancel(ctx), port, maxRuns, runBudget, m.cfg.MaxParallel, m.cfg.MaxDuration, emit)
+	process, err := cfg.StartServer(context.WithoutCancel(ctx), port, maxRuns, runBudget, cfg.MaxParallel, cfg.MaxDuration, emit)
 	if err != nil {
 		m.releaseReservation(req.SessionID)
 		events.close()
 		return Session{}, err
 	}
-	if err := m.cfg.ConfirmListen(ctx, port); err != nil {
+	if err := cfg.ConfirmListen(ctx, port); err != nil {
 		_ = process.Kill()
 		_ = process.Wait()
 		m.releaseReservation(req.SessionID)
@@ -294,12 +312,12 @@ func (m *Manager) Open(ctx context.Context, req OpenRequest) (Session, error) {
 
 	session := &Session{
 		SessionID: req.SessionID,
-		Host:      m.cfg.Host,
+		Host:      cfg.Host,
 		Port:      port,
 		ExpiresAt: expiresAt,
 		MaxRuns:   maxRuns,
 		RunBudget: runBudget,
-		Command:   buildClientCommand(m.cfg.Host, port, parallel, duration, mode, reverse),
+		Command:   buildClientCommand(cfg.Host, port, parallel, duration, mode, reverse),
 		Mode:      mode,
 		Reverse:   reverse,
 		process:   process,
@@ -315,7 +333,7 @@ func (m *Manager) Open(ctx context.Context, req OpenRequest) (Session, error) {
 	ports := m.activePortsLocked()
 	m.mu.Unlock()
 	logging.Infof("iperf open session=%s port=%d active=%d reserved=%d ports=%v max_parallel=%d max_duration=%d max_runs=%d run_budget=%d command=%q",
-		req.SessionID, port, active, reserved, ports, m.cfg.MaxParallel, m.cfg.MaxDuration, maxRuns, runBudget, session.Command)
+		req.SessionID, port, active, reserved, ports, cfg.MaxParallel, cfg.MaxDuration, maxRuns, runBudget, session.Command)
 
 	go m.watch(req.SessionID, process)
 

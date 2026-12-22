@@ -3891,6 +3891,41 @@ describe("minimal control plane", () => {
     expect(body.nodes[0]).toMatchObject({ id: "testnode01", enabled: true, hidden: false, config_version: 1 });
   });
 
+  it("requires both keys before switching challenge providers", async () => {
+    const db = memoryD1();
+    const { headers } = await setupAdmin(db);
+    const change = () => worker.fetch(new Request("http://worker.test/api/admin/project-settings", {
+      method: "POST", headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify({ key: "CHALLENGE_PROVIDER", value: "hcaptcha" }),
+    }), { ...env, DB: db });
+    await insertProjectSetting(db, "HCAPTCHA_SITE_KEY", "site");
+    expect((await change()).status).toBe(409);
+    await insertRuntimeSecret(db, "HCAPTCHA_SECRET_KEY", "secret");
+    expect((await change()).status).toBe(200);
+    const denied = await worker.fetch(new Request("http://worker.test/api/iperf/session", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ node: "testnode01", mode: "tcp" }),
+    }), { ...env, DB: db });
+    expect(await denied.json()).toMatchObject({ error: "hcaptcha_required", provider: "hcaptcha" });
+  });
+
+  it("manual sync needs admin auth and waits for an actual revision report", async () => {
+    const db = memoryD1();
+    const { headers } = await setupAdmin(db);
+    const sync = (auth: Record<string,string>) => worker.fetch(new Request("http://worker.test/api/admin/nodes/sync", {
+      method: "POST", headers: { "content-type": "application/json", ...auth },
+      body: JSON.stringify({ internal_id: "testnode01", domain: "ignored.example.org" }),
+    }), { ...env, DB: db });
+    const send = vi.fn(async (_request: Request) => Response.json({ ok: true }));
+    vi.stubGlobal("fetch", send);
+    try {
+      expect((await sync({})).status).toBe(401);
+      expect(send).not.toHaveBeenCalled();
+      expect(await (await sync(headers)).json()).toEqual({ status: "pending" });
+      expect(send.mock.calls[0][0].url).toBe("https://testnode01.lgtest-node.example/_lg/control/cert/reload");
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("checks node public endpoints behind admin auth", async () => {
     const db = memoryD1();
     const { headers: adminHeaders } = await setupAdmin(db);

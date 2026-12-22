@@ -53,8 +53,20 @@ Controller 提供 `/admin` 管理后台，可用于：
 - 查看节点在线状态、心跳和版本
 - 配置站点名称、Logo、主题、导航和页脚
 - 管理 Agent TLS 证书
-- 配置 Cloudflare Turnstile 和私有地址探测保护
+- 配置 Cloudflare Turnstile、hCaptcha 或 Google reCAPTCHA v2 和私有地址探测保护
 - 启用管理员 TOTP 两步验证
+
+### 验证码
+
+在 **System config → Challenge** 选择 Turnstile、hCaptcha 或 reCAPTCHA v2 复选框。先在服务商处添加 Looking Glass 公开页面的域名，再保存站点密钥和私钥。切换服务商时点击 **Use this provider**，然后刷新公开页面。各服务商独立保存凭据。下载、iPerf3 和网络诊断共用服务端校验，前端按需加载所选组件。
+
+原有 Turnstile 配置继续生效。全新安装未配置验证码时可直接测试。明确切换服务商后需要有效凭据。校验失败或读取配置出错时，会阻止新的受保护请求。
+
+### 配置生效方式
+
+保存节点会立即通知 Agent 拉取配置。更新 Agent 后，功能开关、动态 IP 模式、签名密钥、下载限制、诊断限制和 iPerf3 设置均可热加载。新请求使用新设置，已有会话、下载用量和防重放记录会保留。健康探测接口保持可用。本地文件、环境变量和命令行参数仍按启动时的优先级生效。
+
+有心跳记录的节点显示 **config pending** 时，可以点击 **Sync now** 重试。只有 Agent 回报正在运行的版本才算生效。节点主域名变更需要重启 Agent，旧版 Agent 不支持热加载的配置也会显示 **restart required**。修改本地监听地址等进程级设置仍需重启。
 
 ---
 
@@ -301,7 +313,7 @@ https://your-looking-glass.example/admin
 
 1. 初始化数据库并创建第一个管理员
 2. 配置站点信息和签名密钥
-3. 按需配置节点域名、Turnstile、证书和安全选项
+3. 按需配置节点域名、验证码、证书和安全选项
 4. 在节点管理中创建 Agent 节点
 5. 将生成的一次性安装命令复制到目标服务器执行
 

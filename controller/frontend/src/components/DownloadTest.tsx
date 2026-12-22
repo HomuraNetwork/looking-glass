@@ -1,6 +1,6 @@
 import { ArrowDownToLine, Clock, Copy, Download, Plus } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
-import { ChallengeGate, type ChallengeGateHandle } from "@/components/ChallengeGate";
+import { ChallengeGate, type ChallengeGateHandle, type ChallengeProvider } from "@/components/ChallengeGate";
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -11,6 +11,8 @@ import { cn } from "@/lib/utils";
 interface Props {
   className?: string;
   node?: PublicNode;
+  challengeProvider?: ChallengeProvider;
+  challengeRequired?: boolean;
   challengeSiteKey: string;
 }
 
@@ -78,7 +80,7 @@ export function shouldAutoRunDownloadChallenge(challengeVisible: boolean, challe
   return challengeVisible && challengeToken.length > 0 && !isGenerating;
 }
 
-export const DownloadTest = memo(function DownloadTest({ className, node, challengeSiteKey }: Props) {
+export const DownloadTest = memo(function DownloadTest({ className, node, challengeProvider, challengeRequired, challengeSiteKey }: Props) {
   const [hostKey, setHostKey] = useState<DownloadHostOption["key"]>("primary");
   const [status, setStatus] = useState("Idle");
   const [isGenerating, setIsGenerating] = useState(false);
@@ -108,6 +110,7 @@ export const DownloadTest = memo(function DownloadTest({ className, node, challe
   }, [generated?.linkID]);
 
   function beginGenerate() {
+    if (!challengeSiteKey && !challengeRequired) return void generateLink();
     setChallengeVisible(true);
     setChallengeToken("");
     submittedChallengeRef.current = "";
@@ -115,12 +118,12 @@ export const DownloadTest = memo(function DownloadTest({ className, node, challe
   }
 
   async function generateLink() {
-    if (!node || !challengeToken) return;
+    if (!node || isGenerating || ((challengeRequired || challengeSiteKey) && !challengeToken)) return;
     const requestedNode = node.id;
     setIsGenerating(true);
     setStatus("Generating link");
     try {
-      const token = await requestDownloadToken(node.id, challengeToken);
+      const token = await requestDownloadToken(node.id, challengeToken, undefined, challengeProvider);
       if (latestNodeIDRef.current !== requestedNode) return;
       setGenerated((current) => upsertDownloadLinkState(current, createDownloadLinkState(token)));
       setStatus("Link ready");
@@ -264,7 +267,7 @@ export const DownloadTest = memo(function DownloadTest({ className, node, challe
                   </Button>
                 ) : (
                   <>
-                    <ChallengeGate ref={challengeRef} siteKey={challengeSiteKey} onToken={setChallengeToken} />
+                    <ChallengeGate provider={challengeProvider} ref={challengeRef} siteKey={challengeSiteKey} onToken={setChallengeToken} />
                     <Button size="sm" variant="outline" onClick={() => setChallengeVisible(false)} className="h-8 text-xs">
                       Cancel
                     </Button>

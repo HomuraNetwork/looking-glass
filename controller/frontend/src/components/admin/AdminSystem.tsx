@@ -82,6 +82,12 @@ interface Props {
 
 export type AdminSystemTab = "dns" | "certificates" | "challenge" | "keys" | "behavior";
 
+const challenges = [
+  { value: "turnstile", label: "Cloudflare Turnstile" },
+  { value: "recaptcha", label: "Google reCAPTCHA v2 (checkbox)" },
+  { value: "hcaptcha", label: "hCaptcha" },
+];
+
 const ACME_PROVIDER_PRESETS = [
   {
     value: "letsencrypt",
@@ -140,6 +146,25 @@ export function AdminSystem(props: Props) {
   const [certificateDebug, setCertificateDebug] = useState<AdminCertificateDebug | null>(null);
   const setting = (key: string) => settings.find((item) => item.key === key);
   const secret = (key: string) => secrets.find((item) => item.key === key);
+  const activeChallenge = challenges.find(c => c.value === setting("CHALLENGE_PROVIDER")?.value) ?? challenges[0];
+  const [draftProvider, setDraftProvider] = useState("");
+  const provider = draftProvider || activeChallenge.value;
+  const site = setting(provider.toUpperCase() + "_SITE_KEY");
+  const credential = secret(provider.toUpperCase() + "_SECRET_KEY");
+  const ready = !!(site?.configured && credential?.configured);
+  async function activate() {
+    if (!ready || props.busy) return;
+    props.setBusy("challenge");
+    try {
+      props.onUpdateSetting(await saveAdminProjectSetting("CHALLENGE_PROVIDER", provider));
+      setDraftProvider("");
+      props.onSaved("Challenge provider updated");
+    } catch (error) {
+      props.onError(error instanceof Error ? error.message : "Unable to switch challenge provider");
+    } finally {
+      props.setBusy("");
+    }
+  }
   const acmeSetting = setting("ACME_ENABLED");
   const acmeEnabled = acmeSetting?.value === true;
   const acmeProvider = selectedACMEProvider(setting("ACME_PROVIDER")?.value);
@@ -437,20 +462,27 @@ export function AdminSystem(props: Props) {
           <Card>
             <CardHeader>
               <CardTitle className="text-base">Challenge provider</CardTitle>
-              <CardDescription>Bot challenge for iperf3 and download sessions. Both keys are required to enable it.</CardDescription>
+              <CardDescription>Protect downloads, iPerf3 and diagnostic sessions. Each provider uses its own credentials.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <ProviderSelect
-                label="Provider"
-                value="turnstile"
-                options={[
-                  { value: "turnstile", label: "Cloudflare Turnstile" },
-                  { value: "recaptcha", label: "Google reCAPTCHA", soon: true },
-                  { value: "hcaptcha", label: "hCaptcha", soon: true },
-                ]}
-              />
-              <StringSettingField setting={setting("TURNSTILE_SITE_KEY")} label="Site key (public)" placeholder="0x…" {...props} />
-              <SecretField secret={secret("TURNSTILE_SECRET_KEY")} label="Secret key" {...props} />
+              <ProviderSelect label="Provider" value={provider} onChange={setDraftProvider} options={challenges} />
+              <StringSettingField key={provider + "-site"} setting={site} label="Site key (public)" {...props} />
+              <SecretField key={provider + "-secret"} secret={credential} label="Secret key" {...props} />
+              {provider !== activeChallenge.value ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-sm text-muted-foreground">{activeChallenge.label} stays selected until you switch.</p>
+                  <Button size="sm" disabled={!!props.busy || !ready} onClick={activate}>Use this provider</Button>
+                </div>
+              ) : !ready && (
+                <p className="text-sm text-muted-foreground">
+                  {credential?.configured || setting("CHALLENGE_PROVIDER")?.configured || setting("TURNSTILE_ENFORCED")?.value === true
+                    ? "Incomplete credentials. Visitors cannot complete verification."
+                    : "Verification is off. Save the site key first, then the secret to enable it."}
+                </p>
+              )}
+              {provider === "turnstile" && !setting("CHALLENGE_PROVIDER")?.configured &&
+                <BooleanSettingField setting={setting("TURNSTILE_ENFORCED")} label="Require Turnstile even without a secret"
+                  hint="Block new sessions if credentials are missing." {...props} />}
             </CardContent>
           </Card>
         </TabsContent>
@@ -852,7 +884,8 @@ function ACMEAccountEmailField({
   );
 }
 
-function ProviderSelect({ label, value, options }: {
+function ProviderSelect({ label, value, options, onChange }: {
+  onChange?: (value: string) => void;
   label: string;
   value: string;
   options: { value: string; label: string; soon?: boolean }[];
@@ -860,7 +893,7 @@ function ProviderSelect({ label, value, options }: {
   return (
     <div className="flex flex-col gap-1.5">
       <Label className="text-sm font-medium">{label}</Label>
-      <Select value={value} onValueChange={() => {}}>
+      <Select value={value} onValueChange={onChange}>
         <SelectTrigger className="h-9" aria-label={label}>
           <SelectValue />
         </SelectTrigger>

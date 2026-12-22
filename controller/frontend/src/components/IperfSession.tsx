@@ -1,6 +1,6 @@
 import { type ReactNode, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleDashed, Copy, Gauge, Info, Play, RotateCcw, SlidersHorizontal, Square, Terminal } from "lucide-react";
-import { ChallengeGate, type ChallengeGateHandle } from "@/components/ChallengeGate";
+import { ChallengeGate, type ChallengeGateHandle, type ChallengeProvider } from "@/components/ChallengeGate";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
@@ -14,6 +14,8 @@ import { cn } from "@/lib/utils";
 interface Props {
   className?: string;
   node?: PublicNode;
+  challengeProvider?: ChallengeProvider;
+  challengeRequired?: boolean;
   challengeSiteKey: string;
   onDebug?: (line: string) => void;
 }
@@ -169,7 +171,7 @@ export function iperfOutcomeFromCloseReason(reason: string): IperfRunOutcome {
   return "closed";
 }
 
-export const IperfSession = memo(function IperfSession({ className, node, challengeSiteKey, onDebug }: Props) {
+export const IperfSession = memo(function IperfSession({ className, node, challengeProvider, challengeRequired, challengeSiteKey, onDebug }: Props) {
   const [hostChoice, setHostChoice] = useState<IperfHostChoice>("ipv4");
   const [mode, setMode] = useState<"tcp" | "udp">("tcp");
   const [reverse, setReverse] = useState(false);
@@ -261,22 +263,23 @@ export const IperfSession = memo(function IperfSession({ className, node, challe
 
   function beginOpen() {
     setCloseReason("");
-    setChallengeVisible(true);
+    setChallengeVisible(Boolean(challengeSiteKey || challengeRequired));
     setChallengeToken("");
     setAgentFlow(null);
     setClientConnected(false);
     appendedCloseReasonRef.current = "";
     submittedChallengeRef.current = "";
+    if (!challengeSiteKey && !challengeRequired) return void open();
     setCommand("Complete challenge to start iPerf3");
   }
 
   async function open() {
-    if (!node || !challengeToken) return;
+    if (!node || isOpening || ((challengeRequired || challengeSiteKey) && !challengeToken)) return;
     const generation = ++openGeneration.current;
     setIsOpening(true);
     setCommand("opening session");
     try {
-      const session = await requestIperfSession({ node: node.id, mode, reverse, duration, parallel, turnstileToken: challengeToken });
+      const session = await requestIperfSession({ node: node.id, mode, reverse, duration, parallel, provider: challengeProvider, turnstileToken: challengeToken });
       if (generation !== openGeneration.current) {
         void closeIperfSession(node.id, session.session_id).catch(() => {});
         return;
@@ -639,7 +642,7 @@ export const IperfSession = memo(function IperfSession({ className, node, challe
                         </Button>
                       ) : (
                         <>
-                          <ChallengeGate ref={challengeRef} siteKey={challengeSiteKey} onToken={setChallengeToken} />
+                          <ChallengeGate provider={challengeProvider} ref={challengeRef} siteKey={challengeSiteKey} onToken={setChallengeToken} />
                           <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => setChallengeVisible(false)}>
                             Cancel
                           </Button>

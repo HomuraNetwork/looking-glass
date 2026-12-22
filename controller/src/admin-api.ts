@@ -313,6 +313,23 @@ export async function handleAdminDNSSettings(request: Request, env: Env): Promis
   return json({ settings });
 }
 
+export async function handleAdminNodeSync(request: Request, env: Env): Promise<Response> {
+  const auth = await requireAdmin(request, env);
+  if (auth) return auth;
+  if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
+  const { internal_id } = await readJSON<{ internal_id?: string }>(request);
+  const node = internal_id ? await getAdminNode(env.DB, internal_id) : null;
+  if (!node) return json({ error: "node_not_found" }, { status: 404 });
+  if (node.config_applied_version === node.config_version) return json({ status: "applied" });
+  const delivery = await triggerNodeSync(env, node);
+  // A successful HTTP response alone does not confirm the running revision.
+  const current = await getAdminNode(env.DB, node.internal_id);
+  if (!current) return json({ error: "node_not_found" }, { status: 404 });
+  if (current.config_applied_version === current.config_version) return json({ status: "applied" });
+  if (current.config_staged_version === current.config_version) return json({ status: "restart" });
+  return json({ status: delivery.ok ? "pending" : "unreachable" });
+}
+
 export async function handleAdminNodeCheck(request: Request, env: Env): Promise<Response> {
   const auth = await requireAdmin(request, env);
   if (auth) return auth;
@@ -800,6 +817,17 @@ export async function handleAdminProjectSettings(request: Request, env: Env): Pr
     return json(await projectSettingStatus(env.DB, body.key));
   }
   try {
+    if (body.key === "CHALLENGE_PROVIDER") {
+      const keys = { turnstile: "TURNSTILE", recaptcha: "RECAPTCHA", hcaptcha: "HCAPTCHA" } as const;
+      if (typeof body.value !== "string" || !Object.hasOwn(keys, body.value)) {
+        return json({ error: "invalid_challenge_provider" }, { status: 400 });
+      }
+      const prefix = keys[body.value as keyof typeof keys];
+      if (!(await projectSettingStatus(env.DB, `${prefix}_SITE_KEY`)).configured ||
+          !(await runtimeSecretStatus(env.DB, `${prefix}_SECRET_KEY`)).configured) {
+        return json({ error: "challenge_credentials_required" }, { status: 409 });
+      }
+    }
     await setProjectSetting(env.DB, body.key, body.value);
   } catch (error) {
     if (error instanceof Error && error.message === "setting_value_required") return json({ error: "setting_value_required" }, { status: 400 });

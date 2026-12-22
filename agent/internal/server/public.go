@@ -5,8 +5,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -113,32 +115,47 @@ func builtinRunner(opts PublicOptions) lgjob.Runner {
 }
 
 func NewPublicHandler(opts PublicOptions) http.Handler {
-	// Default the execute-time guard on for the built-in runner so all
-	// job paths are covered; an explicit *bool from the bundle wins.
-	// The guard itself lives in lgjob.Runner.Run so every caller of the
-	// runner (not just this handler) is protected.
-	if opts.GuardPrivateIP == nil {
-		enabled := true
-		opts.GuardPrivateIP = &enabled
-	}
-	if opts.JobRunner == nil {
-		opts.JobRunner = builtinRunner(opts)
-	}
-	opts.JobRunner = applyRunnerGuardFlag(opts.JobRunner, opts.GuardPrivateIP)
-	downloadSem := newSemaphore(defaultDownloadConcurrency)
-	if opts.DownloadConcurrency > 0 {
-		downloadSem = newSemaphore(opts.DownloadConcurrency)
-	}
+	h, _ := NewReloadablePublicHandler(opts)
+	return h
+}
+
+// Each request takes one immutable snapshot. The shared admission counters
+// are never replaced, so a reload cannot grant a second concurrency budget.
+func NewReloadablePublicHandler(initial PublicOptions) (http.Handler, func(PublicOptions)) {
+	var current atomic.Pointer[PublicOptions]
+	downloads := newIPJobLimiter(defaultDownloadConcurrency)
 	jobLimiter := newIPJobLimiter(defaultJobConcurrencyPerIP)
-	if opts.JobConcurrencyPerIP > 0 {
-		jobLimiter = newIPJobLimiter(opts.JobConcurrencyPerIP)
+	update := func(opts PublicOptions) {
+		// Default the execute-time guard on for the built-in runner so all
+		// job paths are covered; an explicit *bool from the bundle wins.
+		// The guard itself lives in lgjob.Runner.Run so every caller of the
+		// runner (not just this handler) is protected.
+		if opts.GuardPrivateIP == nil {
+			enabled := true
+			opts.GuardPrivateIP = &enabled
+		}
+		if opts.JobRunner == nil {
+			opts.JobRunner = builtinRunner(opts)
+		}
+		opts.JobRunner = applyRunnerGuardFlag(opts.JobRunner, opts.GuardPrivateIP)
+		if opts.DownloadConcurrency <= 0 {
+			opts.DownloadConcurrency = defaultDownloadConcurrency
+		}
+		if opts.JobConcurrencyPerIP <= 0 {
+			opts.JobConcurrencyPerIP = defaultJobConcurrencyPerIP
+		}
+		downloads.setLimit(opts.DownloadConcurrency)
+		jobLimiter.setLimit(opts.JobConcurrencyPerIP)
+		current.Store(&opts)
 	}
+	update(initial)
 	jobGlobalSem := newSemaphore(defaultJobConcurrencyGlobal)
-	if opts.JobConcurrencyGlobal > 0 {
-		jobGlobalSem = newSemaphore(opts.JobConcurrencyGlobal)
+	if initial.JobConcurrencyGlobal > 0 {
+		jobGlobalSem = newSemaphore(initial.JobConcurrencyGlobal)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/generate_204", func(w http.ResponseWriter, r *http.Request) {
+		opts := *current.Load()
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
 			return
@@ -147,6 +164,7 @@ func NewPublicHandler(opts PublicOptions) http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/info", func(w http.ResponseWriter, r *http.Request) {
+		opts := *current.Load()
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
 			return
@@ -165,6 +183,7 @@ func NewPublicHandler(opts PublicOptions) http.Handler {
 		})
 	})
 	mux.HandleFunc("/download/", func(w http.ResponseWriter, r *http.Request) {
+		opts := *current.Load()
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
 			return
@@ -172,6 +191,10 @@ func NewPublicHandler(opts PublicOptions) http.Handler {
 		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/download/"), "/")
 		if len(parts) != 2 {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad_download_path"})
+			return
+		}
+		if opts.Features != nil && !slices.Contains(opts.Features, "download") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "feature_disabled"})
 			return
 		}
 		claims, err := opts.Verifier.VerifyDownload(r.Context(), parts[0], token.RequestContext{
@@ -193,11 +216,12 @@ func NewPublicHandler(opts PublicOptions) http.Handler {
 		}
 		// Cheap rejection paths first: a saturated or over-budget token
 		// must not trigger random byte generation.
-		if !downloadSem.tryAcquire() {
+		release, ok := downloads.acquire("all")
+		if !ok {
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "download_busy"})
 			return
 		}
-		defer downloadSem.release()
+		defer release()
 		if opts.DownloadBudget != nil && !opts.DownloadBudget.Allow(parts[0], size, time.Now()) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "download_limit_exceeded"})
 			return
@@ -214,6 +238,7 @@ func NewPublicHandler(opts PublicOptions) http.Handler {
 		}
 	})
 	mux.HandleFunc("/jobs/", func(w http.ResponseWriter, r *http.Request) {
+		opts := *current.Load()
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
 			return
@@ -281,7 +306,7 @@ func NewPublicHandler(opts PublicOptions) http.Handler {
 		writer := websocketWriter{conn: conn}
 		_ = opts.JobRunner.Run(ctx, claims, writer)
 	})
-	return mux
+	return mux, update
 }
 
 // applyRunnerGuardFlag threads the bundle's guard_private_ip flag into

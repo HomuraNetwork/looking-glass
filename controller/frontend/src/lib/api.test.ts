@@ -20,6 +20,11 @@ import {
 import type { AdminNodeFormInput } from "./api";
 
 describe("agent URL builders", () => {
+  it("uses the provider-neutral field for non-Turnstile proof tokens", () => {
+    expect(buildDownloadTokenPayload("n", "proof", undefined, "recaptcha")).toEqual({ node: "n", challenge_token: "proof" });
+    expect(buildLiveSessionPayload("n", "proof", "hcaptcha")).toEqual({ node: "n", challenge_token: "proof" });
+  });
+
   it("builds required public endpoint paths", () => {
     vi.stubGlobal("location", { protocol: "https:", host: "lg.example.net" });
     const node = { id: "testnode01", domain: "testnode01.lgtest-node.example" };

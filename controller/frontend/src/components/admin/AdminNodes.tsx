@@ -29,7 +29,7 @@ import type {
 } from "@/lib/api";
 import {
   adminNodeFeatures, isAdminNodeFeature, upsertAdminNode,
-  upsertAdminNodeDNS, checkAdminNode, issueAdminNodeInit, deleteAdminNode,
+  upsertAdminNodeDNS, syncAdminNode, checkAdminNode, issueAdminNodeInit, deleteAdminNode,
   reorderAdminNodes,
 } from "@/lib/api";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -198,7 +198,21 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
     finally { setBusy(""); }
   }
 
-  async function handleCheck(node: AdminNode) {    setBusy(`check:${node.id}`);
+  async function handleSync(node: AdminNode) {
+    if (!node.internal_id || busy) return;
+    setBusy("sync:" + node.id);
+    try {
+      const result = await syncAdminNode(node.internal_id);
+      if (result.status === "applied") onSaved(node.id + " confirmed the latest configuration");
+      else if (result.status === "restart") onSaved(node.id + " needs an Agent restart");
+      else if (result.status === "pending") onSaved(node.id + " is still awaiting confirmation");
+      else onError(node.id + " did not complete the reload. The Agent will retry on its next pull.");
+    } catch (e) { onError(e instanceof Error ? e.message : "Sync failed"); }
+    finally { setBusy(""); onRefresh(); }
+  }
+
+  async function handleCheck(node: AdminNode) {
+    setBusy(`check:${node.id}`);
     try {
       const result = await checkAdminNode(node.id);
       setChecks((c) => ({ ...c, [node.id]: result }));
@@ -364,6 +378,7 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
                   canMoveUp={fullIndex > 0}
                   canMoveDown={fullIndex >= 0 && fullIndex < nodes.length - 1}
                   onSelect={() => openNodeEditor(node)}
+                  onSync={() => handleSync(node)}
                   onCheck={() => handleCheck(node)}
                   onToggle={() => handleToggleEnabled(node)}
                   onReInit={() => setReinitTarget(node)}
@@ -432,7 +447,7 @@ export function AdminNodes({ nodes, dnsConfig, onDNSConfig, onSaved, onError, on
                       <div className="text-muted-foreground">{node.public_ipv6 || ""}</div>
                     </td>
                     <td className="px-3 py-2.5 align-top">
-                      <NodeStateBadges node={node} check={checks[node.id]} />
+                      <NodeStateBadges node={node} check={checks[node.id]} busy={busy} onSync={() => handleSync(node)} />
                     </td>
                     <td className="px-3 py-2.5 text-right align-top">
                       <div className="flex items-center gap-1 justify-end" onClick={(e) => e.stopPropagation()}>
@@ -732,7 +747,7 @@ export function formatNodeTime(seconds?: number): string {
   return new Date(seconds * 1000).toLocaleDateString();
 }
 
-function NodeStateBadges({ node, check }: { node: AdminNode; check?: AdminNodeCheck }) {
+function NodeStateBadges({ node, check, busy, onSync }: { node: AdminNode; check?: AdminNodeCheck; busy: string; onSync: () => void }) {
   // The node is out of sync when the config it confirmed serving trails the
   // current revision the controller has (e.g. a change it has not pulled yet).
   const configPending = (node.config_applied_version ?? 0) < node.config_version;
@@ -763,6 +778,12 @@ function NodeStateBadges({ node, check }: { node: AdminNode; check?: AdminNodeCh
         <Badge variant="outline" className="text-xs border-warning/50 text-warning" title={restart ? `${versions} · Restart the agent to apply the downloaded config` : versions}>
           {restart ? "restart required" : "config pending"}
         </Badge>
+      )}
+      {configPending && !restart && node.internal_id && node.last_seen_at != null && (
+        <button type="button" className="text-xs text-primary underline disabled:opacity-50"
+          disabled={!!busy} onClick={e => { e.stopPropagation(); onSync(); }}>
+          {busy === "sync:" + node.id ? "Syncing…" : "Sync now"}
+        </button>
       )}
       {check && (
         <Badge variant={check.healthy ? "secondary" : "destructive"} className="text-xs gap-0.5" title={checkTitle(check)}>
@@ -948,11 +969,11 @@ async function copyText(text: string, label: string, onSaved: (msg: string) => v
 
 function NodeCard({
   node, check, isSelected, busy,
-  canMoveUp, canMoveDown, onSelect, onCheck, onToggle, onReInit, onDelete, onMove, onSaved, onError,
+  canMoveUp, canMoveDown, onSelect, onSync, onCheck, onToggle, onReInit, onDelete, onMove, onSaved, onError,
 }: {
   node: AdminNode; check?: AdminNodeCheck; isSelected: boolean; busy: string;
   canMoveUp: boolean; canMoveDown: boolean;
-  onSelect: () => void; onCheck: () => void; onToggle: () => void;
+  onSelect: () => void; onSync: () => void; onCheck: () => void; onToggle: () => void;
   onReInit: () => void; onDelete: () => void; onMove: (direction: -1 | 1) => void;
   onSaved: (msg: string) => void; onError: (msg: string) => void;
 }) {
@@ -969,7 +990,7 @@ function NodeCard({
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h3 className="font-mono text-sm font-bold text-primary truncate">{node.id}</h3>
-            <NodeStateBadges node={node} check={check} />
+            <NodeStateBadges node={node} check={check} busy={busy} onSync={onSync} />
           </div>
           <p className="mt-0.5 text-xs text-muted-foreground truncate">{node.display_name || node.domain}</p>
         </div>

@@ -42,6 +42,13 @@ func NewBudget(limits BudgetLimits) *Budget {
 	}
 }
 
+// SetLimits preserves usage already charged to outstanding links.
+func (b *Budget) SetLimits(limits BudgetLimits) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.limits = limits
+}
+
 // Allow records one request for rawToken serving requestBytes. It returns
 // false when the token has exhausted its request or byte budget for the
 // current window; rejected requests must not generate bytes.

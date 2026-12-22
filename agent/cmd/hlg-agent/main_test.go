@@ -1111,22 +1111,30 @@ func TestStartupReportsServingRevisionBeforeFirstPoll(t *testing.T) {
 	}
 }
 
-func TestConfigRequiresRestartOnlyForServingChanges(t *testing.T) {
+func TestConfigDoesNotAcknowledgeUpdatesWithoutLiveHandlers(t *testing.T) {
+	runner := &syncRunner{}
+	applied := func(active, next *config.SignedBundle) bool {
+		ok, err := runner.applyLiveConfig(active, next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
 	active := config.SignedBundle{NodeID: "edge", Version: 1, Domain: "node.example", ConfigKID: "v1"}
 	next := active
 	next.Version++
 	next.PublicIPv4 = "192.0.2.10"
 	next.IssuedAt++
-	if !sameServingConfig(&active, &next) {
+	if !applied(&active, &next) {
 		t.Fatal("live address update should not require restart")
 	}
 	next.Limits.IperfPortMin++
-	if sameServingConfig(&active, &next) {
+	if applied(&active, &next) {
 		t.Fatal("staged limits must not be acknowledged")
 	}
 	next = active
 	next.ConfigKID = "v2"
-	if sameServingConfig(&active, &next) {
+	if applied(&active, &next) {
 		t.Fatal("a staged signing key must not be acknowledged")
 	}
 }

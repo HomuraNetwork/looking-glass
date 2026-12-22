@@ -20,6 +20,7 @@ interface IperfRequest {
   reverse?: boolean;
   duration: number;
   parallel: number;
+  challenge_token?: string;
   turnstile_token?: string;
 }
 
@@ -39,12 +40,12 @@ export async function handleIperfSession(request: Request, env: Env): Promise<Re
   await expireOpenIperfSessions(env.DB);
 
   const challenge = await createChallengeVerifier(env.DB).verify({
-    token: body.turnstile_token,
+    token: body.challenge_token ?? body.turnstile_token,
     request,
     idempotencyKey: crypto.randomUUID(),
   });
   if (challenge.status !== "success") {
-    return json({ error: challengeError(challenge.status), provider: challenge.provider }, { status: challengeStatusCode(challenge.status) });
+    return json({ error: challengeError(challenge.status, challenge.provider), provider: challenge.provider }, { status: challengeStatusCode(challenge.status) });
   }
 
   const rateLimit = await consumeRateLimit({
