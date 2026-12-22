@@ -71,24 +71,6 @@ export function KeyMigration(props: Props) {
     } catch (err) { log(String(err)); } finally { setBusy(false); }
   }
 
-  async function recoverLegacy() {
-    if (busy || !plan) return;
-    setBusy(true);
-    try {
-      const result = await runKeyMigration("recover_legacy");
-      if (result.status === "cleared" || result.status === "restored_candidate" || result.status === "none") {
-        log(result.message || result.status);
-      } else {
-        log(failureText(result));
-      }
-    } catch (err) {
-      log(String(err));
-    } finally {
-      try { (await listAdminRuntimeSecrets()).forEach(props.onSecret); } catch { log("Refresh to check current keys."); }
-      props.onRefresh(); setBusy(false);
-    }
-  }
-
   async function run(deliveryOnly: boolean) {
     if (busy || !plan) return;
     setBusy(true); setRetry(false);
@@ -151,13 +133,9 @@ export function KeyMigration(props: Props) {
           <p><strong>Enrolled nodes</strong> · {plan.nodes.length} total, {plan.nodes.filter(n => n.legacy).length} identities to migrate</p>
           {change && <p>All nodes must prepare successfully. The switch invalidates old tokens and reloads configuration and certificates on each node.</p>}
           {blocked && <p role="alert">Resolve pending configuration first on {plan.nodes.filter(n => n.pending).map(n => n.name).join(", ")}.</p>}
-          {(props.enabled || plan.accountPending) && <div className="space-y-2 border-t pt-3">
+          {props.enabled && <div className="space-y-2 border-t pt-3">
             <p><strong>ACME</strong> · {zero ? "ZeroSSL" : props.provider} · {account?.curve ?? "New account"}</p>
-            {plan.accountPending && <div className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3">
-              <p role="alert">A legacy _acme_rollover state from an older keyChange attempt is present. Renewal and Reissue use ACME_ACCOUNT_JWK normally, but resolve this once to confirm which key the CA accepts and clear the staged state.</p>
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void recoverLegacy()}>Resolve legacy ACME state</Button>
-            </div>}
-            {!plan.accountPending && account?.curve === "P-256" && <p className="text-xs text-muted-foreground">
+            {account?.curve === "P-256" && <p className="text-xs text-muted-foreground">
               The ACME account still uses P-256. Use Certificates → Re-register ACME account to create a new P-384 account; this wizard does not use keyChange or background retries.
             </p>}
             {pendingOrder ? <p>Complete the active order in Certificates before migrating ACME.</p> : <>

@@ -10,7 +10,7 @@ import { bytesToBase64URL, publicKeyFromJWK } from "../src/signing";
 import { migrateKeys, migrationPlan, publicOffer, redeployKeys } from "../src/key-migration";
 import {
   ACMERequestError, ACMEStepError, beginManagedCertificateOrder, describeACMEError,
-  reregisterAccount, resolveLegacyAccountRollover,
+  reregisterAccount,
 } from "../src/acme";
 
 afterEach(() => { vi.unstubAllGlobals(); });
@@ -149,16 +149,6 @@ async function seedACMEAccount(db: Awaited<ReturnType<typeof database>>) {
   return { jwk, value };
 }
 
-async function seedLegacyStagedRollover(db: Awaited<ReturnType<typeof database>>, ca: string, oldX: string, key: string) {
-  await db.prepare("INSERT INTO runtime_secrets (key, value, updated_at) VALUES (?, ?, ?)")
-    .bind("_acme_rollover", JSON.stringify({
-      url: ca + "keyChange",
-      kid: ca + "account/old",
-      oldX,
-      key,
-    }), Math.floor(Date.now() / 1000)).run();
-}
-
 it("re-registers an ACME account with a P-384 key only after confirmation", async () => {
   const db = await database();
   const { jwk, value } = await seedACMEAccount(db);
@@ -167,7 +157,6 @@ it("re-registers an ACME account with a P-384 key only after confirmation", asyn
 
   expect(await reregisterAccount({ DB: db }, mock.fetcher)).toEqual({ status: "applied", mode: "reregister" });
   expect(mock.stats()).toEqual({ registrations: 1, oldAccountRequests: 0, keyChangeCalls: 0 });
-  expect(await db.prepare("SELECT key FROM runtime_secrets WHERE key='_acme_rollover'").first()).toBeNull();
   const row = await db.prepare("SELECT value FROM runtime_secrets WHERE key='ACME_ACCOUNT_JWK'").first<{ value: string }>();
   expect(JSON.parse(row!.value)).toMatchObject({ crv: "P-384" });
   expect(JSON.parse(row!.value)).not.toEqual(JSON.parse(value));
@@ -183,8 +172,6 @@ it("keeps the old key after a rejected registration and does not block renewal",
   await setProjectSetting(db, "CLOUDFLARE_ZONE_ID", "zone-id");
   await setRuntimeSecret(db, "CLOUDFLARE_DNSUPDATE_API_KEY", "dns-token");
   await saveDNSSettings(db, { base: "example.org", v4_base: "", v6_base: "", single_base: true });
-  const candidateKey = await generateRuntimeSecretValue("ACME_ACCOUNT_JWK");
-  await seedLegacyStagedRollover(db, ca, jwk.x!, candidateKey);
   const oldKid = ca + "account/old";
   const orderURL = ca + "order/1";
   const authzURL = ca + "authz/1";
@@ -243,7 +230,6 @@ it("keeps the old key after a rejected registration and does not block renewal",
   expect(rejected).toMatchObject({ step: "register" });
   expect((rejected as Error).message).toContain("EAB rejected by CA");
   expect(await db.prepare("SELECT value FROM runtime_secrets WHERE key='ACME_ACCOUNT_JWK'").first()).toEqual({ value });
-  expect(await db.prepare("SELECT key FROM runtime_secrets WHERE key='_acme_rollover'").first()).not.toBeNull();
   expect(registrationAttempts).toBe(1);
 
   const order = await beginManagedCertificateOrder({ DB: db }, fetcher);
@@ -277,7 +263,6 @@ it("keeps the old key and does not deactivate the old account when the D1 save f
   expect((error as Error).message).toContain("d1_write_failed");
   expect(mock.stats()).toEqual({ registrations: 1, oldAccountRequests: 0, keyChangeCalls: 0 });
   expect(await db.prepare("SELECT value FROM runtime_secrets WHERE key='ACME_ACCOUNT_JWK'").first()).toEqual({ value });
-  expect(await db.prepare("SELECT key FROM runtime_secrets WHERE key='_acme_rollover'").first()).toBeNull();
 });
 
 it("requires saved EAB credentials before registering a replacement account", async () => {
@@ -299,43 +284,6 @@ it("requires saved EAB credentials before registering a replacement account", as
   expect(result).toMatchObject({ status: "eab_required" });
   expect(result.reason).toContain("ACME_EAB_KEY_ID");
   expect(result.reason).toContain("ACME_EAB_HMAC_KEY");
-  expect(await db.prepare("SELECT key FROM runtime_secrets WHERE key='_acme_rollover'").first()).toBeNull();
-});
-
-it("clears a legacy _acme_rollover state when the saved key is still active", async () => {
-  const db = await database();
-  const { jwk, value } = await seedACMEAccount(db);
-  const mock = mockEABDirectory(jwk.x!, { oldActive: true });
-  await setProjectSetting(db, "ACME_DIRECTORY_URL", mock.ca);
-  const candidateKey = await generateRuntimeSecretValue("ACME_ACCOUNT_JWK");
-  await seedLegacyStagedRollover(db, mock.ca, jwk.x!, candidateKey);
-
-  expect(await resolveLegacyAccountRollover({ DB: db }, mock.fetcher)).toMatchObject({
-    status: "cleared",
-    active_key: "old",
-  });
-  expect(await db.prepare("SELECT value FROM runtime_secrets WHERE key='ACME_ACCOUNT_JWK'").first()).toEqual({ value });
-  expect(await db.prepare("SELECT key FROM runtime_secrets WHERE key='_acme_rollover'").first()).toBeNull();
-});
-
-it("restores the staged key only when the CA confirms it and the saved key is gone", async () => {
-  const db = await database();
-  const { jwk, value } = await seedACMEAccount(db);
-  const candidateKey = await generateRuntimeSecretValue("ACME_ACCOUNT_JWK");
-  const candidate = JSON.parse(candidateKey) as JsonWebKey;
-  const mock = mockEABDirectory(jwk.x!, { oldActive: false, newX: candidate.x });
-  await setProjectSetting(db, "ACME_DIRECTORY_URL", mock.ca);
-  await seedLegacyStagedRollover(db, mock.ca, jwk.x!, candidateKey);
-
-  expect(await resolveLegacyAccountRollover({ DB: db }, mock.fetcher)).toMatchObject({
-    status: "restored_candidate",
-    active_key: "candidate",
-  });
-  const row = await db.prepare("SELECT value FROM runtime_secrets WHERE key='ACME_ACCOUNT_JWK'").first<{ value: string }>();
-  expect(row).toEqual({ value: candidateKey });
-  expect(JSON.parse(row!.value)).toMatchObject({ crv: "P-384", x: candidate.x });
-  expect(row!.value).not.toBe(value);
-  expect(await db.prepare("SELECT key FROM runtime_secrets WHERE key='_acme_rollover'").first()).toBeNull();
 });
 
 it("reports the real CA response for administrator diagnostics", () => {

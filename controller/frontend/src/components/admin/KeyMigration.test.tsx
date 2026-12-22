@@ -71,17 +71,3 @@ it("blocks switching while an enrolled node still needs to apply configuration",
   expect(button("Migrate and deploy").disabled).toBe(true);
   expect(document.querySelector('[role="alert"]')?.textContent).toContain("edge");
 });
-
-it("shows the real CA response when resolving legacy rollover state fails", async () => {
-  api.reviewKeyMigration.mockResolvedValue({ accountPending: true, digest: "pending", keys: [], nodes: [] });
-  await review();
-  api.runKeyMigration.mockResolvedValueOnce({
-    status: "error",
-    step: "legacy_lookup",
-    reason: "acme_request_failed:500: urn:ietf:params:acme:error:serverInternal: Not yet implemented",
-    error: { response: '{"type":"urn:ietf:params:acme:error:serverInternal","detail":"Not yet implemented"}' },
-  });
-  await click(button("Resolve legacy ACME state"));
-  expect(document.body.textContent).toContain("legacy_lookup:");
-  expect(document.body.textContent).toContain("CA response:");
-});

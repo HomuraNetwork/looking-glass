@@ -908,7 +908,6 @@ export async function fetchClientTraceInfo(): Promise<ClientTraceInfo> {
 }
 
 export interface MigrationPlan {
-  accountPending: boolean;
   digest: string;
   keys: string[];
   nodes: { name: string; legacy: boolean; pending: boolean }[];
@@ -933,15 +932,13 @@ export interface KeyMigrationResult {
   status: string;
   pending?: string[];
   reason?: string;
-  message?: string;
   step?: string;
   error?: KeyMigrationError;
   warning?: string;
   mode?: "reregister";
-  active_key?: "old" | "candidate";
 }
 
-export async function runKeyMigration(action: "cluster" | "account" | "redeploy" | "recover_legacy", digest?: string): Promise<KeyMigrationResult> {
+export async function runKeyMigration(action: "cluster" | "account" | "redeploy", digest?: string): Promise<KeyMigrationResult> {
   const response = await fetch("/api/admin/key-migration", {
     method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" },
     body: JSON.stringify({ action, digest, confirm: "MIGRATE_P384" }), signal: AbortSignal.timeout(120_000),

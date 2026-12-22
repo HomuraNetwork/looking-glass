@@ -34,7 +34,7 @@ import {
 import {
   ACMERequestError, ACMEStepError, describeACMEError, managedCertificateDomains,
   beginManagedCertificateOrder, finalizeManagedCertificateOrder, cancelManagedCertificateOrder, pendingCertificateOrder,
-  withCertificateIssuanceLock, reregisterAccount, resolveLegacyAccountRollover,
+  withCertificateIssuanceLock, reregisterAccount,
   requestZeroSSLEABCredentials,
 } from "./acme";
 import { isSafePublicLink } from "./safe-url";
@@ -503,17 +503,6 @@ export async function handleAdminKeyMigration(request: Request, env: Env): Promi
       const info = error instanceof ACMEStepError ? error.info : describeACMEError(error);
       const step = error instanceof ACMEStepError ? error.step : "account";
       workerWarn("acme.account_reregister_failed", { step, reason: info.message, status: info.status, url: info.url });
-      return json({ status: "error", step, reason: info.message, error: info });
-    }
-  }
-  if (body.action === "recover_legacy") {
-    try {
-      const locked = await withCertificateIssuanceLock(env, () => resolveLegacyAccountRollover(env));
-      return json(locked.ran ? locked.value : { status: "busy" });
-    } catch (error) {
-      const info = error instanceof ACMEStepError ? error.info : describeACMEError(error);
-      const step = error instanceof ACMEStepError ? error.step : "legacy";
-      workerWarn("acme.legacy_rollover_failed", { step, reason: info.message, status: info.status, url: info.url });
       return json({ status: "error", step, reason: info.message, error: info });
     }
   }
