@@ -50,7 +50,7 @@ it("requires separate consent before registering ZeroSSL and requesting issuance
   expect(api.beginAdminCertificateOrder).toHaveBeenCalledTimes(1);
 });
 
-it("reuses EAB and rotates the account only after the cluster acknowledges", async () => {
+it("migrates signing keys and nodes without running ACME account re-registration", async () => {
   api.listAdminRuntimeSecrets.mockResolvedValue([
     { key: "ACME_ACCOUNT_JWK", configured: true, curve: "P-256" },
     { key: "ACME_EAB_HMAC_KEY", configured: true },
@@ -60,7 +60,7 @@ it("reuses EAB and rotates the account only after the cluster acknowledges", asy
   expect(api.runKeyMigration).not.toHaveBeenCalled();
   await click(checkbox("Reissue now"));
   await click(button("Migrate and deploy"));
-  expect(api.runKeyMigration.mock.calls).toEqual([["cluster", "before"], ["account"]]);
+  expect(api.runKeyMigration.mock.calls).toEqual([["cluster", "before"]]);
   expect(api.registerZeroSSLEAB).not.toHaveBeenCalled();
   expect(api.beginAdminCertificateOrder).toHaveBeenCalledTimes(1);
 });
@@ -72,15 +72,16 @@ it("blocks switching while an enrolled node still needs to apply configuration",
   expect(document.querySelector('[role="alert"]')?.textContent).toContain("edge");
 });
 
-it("shows the real CA response when account re-registration fails", async () => {
+it("shows the real CA response when resolving legacy rollover state fails", async () => {
   api.reviewKeyMigration.mockResolvedValue({ accountPending: true, digest: "pending", keys: [], nodes: [] });
   await review();
   api.runKeyMigration.mockResolvedValueOnce({
     status: "error",
+    step: "legacy_lookup",
     reason: "acme_request_failed:500: urn:ietf:params:acme:error:serverInternal: Not yet implemented",
     error: { response: '{"type":"urn:ietf:params:acme:error:serverInternal","detail":"Not yet implemented"}' },
   });
-  await click(button("Migrate and deploy"));
-  expect(document.body.textContent).toContain("urn:ietf:params:acme:error:serverInternal");
+  await click(button("Resolve legacy ACME state"));
+  expect(document.body.textContent).toContain("legacy_lookup:");
   expect(document.body.textContent).toContain("CA response:");
 });

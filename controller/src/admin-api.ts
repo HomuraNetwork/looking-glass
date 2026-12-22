@@ -32,9 +32,9 @@ import {
   setRuntimeSecret,
 } from "./runtime-secrets";
 import {
-  ACMERequestError, describeACMEError, managedCertificateDomains,
+  ACMERequestError, ACMEStepError, describeACMEError, managedCertificateDomains,
   beginManagedCertificateOrder, finalizeManagedCertificateOrder, cancelManagedCertificateOrder, pendingCertificateOrder,
-  withCertificateIssuanceLock, rolloverAccount,
+  withCertificateIssuanceLock, reregisterAccount, resolveLegacyAccountRollover,
   requestZeroSSLEABCredentials,
 } from "./acme";
 import { isSafePublicLink } from "./safe-url";
@@ -497,12 +497,24 @@ export async function handleAdminKeyMigration(request: Request, env: Env): Promi
   if (body.action === "redeploy") return json(await redeployKeys(env));
   if (body.action === "account") {
     try {
-      const locked = await withCertificateIssuanceLock(env, () => rolloverAccount(env));
+      const locked = await withCertificateIssuanceLock(env, () => reregisterAccount(env));
       return json(locked.ran ? locked.value : { status: "busy" });
     } catch (error) {
-      const info = describeACMEError(error);
-      workerWarn("acme.account_migration_failed", { reason: info.message, status: info.status, url: info.url });
-      return json({ status: "error", reason: info.message, error: info });
+      const info = error instanceof ACMEStepError ? error.info : describeACMEError(error);
+      const step = error instanceof ACMEStepError ? error.step : "account";
+      workerWarn("acme.account_reregister_failed", { step, reason: info.message, status: info.status, url: info.url });
+      return json({ status: "error", step, reason: info.message, error: info });
+    }
+  }
+  if (body.action === "recover_legacy") {
+    try {
+      const locked = await withCertificateIssuanceLock(env, () => resolveLegacyAccountRollover(env));
+      return json(locked.ran ? locked.value : { status: "busy" });
+    } catch (error) {
+      const info = error instanceof ACMEStepError ? error.info : describeACMEError(error);
+      const step = error instanceof ACMEStepError ? error.step : "legacy";
+      workerWarn("acme.legacy_rollover_failed", { step, reason: info.message, status: info.status, url: info.url });
+      return json({ status: "error", step, reason: info.message, error: info });
     }
   }
   return json({ error: "invalid_migration" }, { status: 400 });
@@ -518,9 +530,6 @@ export async function handleAdminRuntimeSecrets(request: Request, env: Env): Pro
   if (!body.key || !isRuntimeSecretKey(body.key)) return json({ error: "invalid_secret_key" }, { status: 400 });
   if (body.reset === true) {
     return json({ error: "secret_reset_disabled" }, { status: 400 });
-  }
-  if (body.key === "ACME_ACCOUNT_JWK" && await env.DB.prepare("SELECT key FROM runtime_secrets WHERE key = ?").bind("_acme_rollover").first()) {
-    return json({ error: "finish_account_rollover_first" }, { status: 409 });
   }
   const current = await runtimeSecretStatus(env.DB, body.key);
   if (current.configured && body.override !== true) return json({ error: "secret_override_required" }, { status: 409 });

@@ -247,11 +247,12 @@ Controller 支持集中管理 Agent TLS 证书，包括：
 1. 保留原密钥，先更新 Controller，再将全部已注册 Agent 升级到支持迁移的版本。妥善保管并备份 Agent 数据目录，包括其中的 `p384/` 子目录。先处理待应用的配置或需要重启的节点。
 2. 进入 **System → Signing keys → Review P-384 migration**，核对节点、签名密钥和 ACME 选项。轮换签名密钥会使已签发的旧令牌失效，建议安排维护窗口。
 3. 点击一次 **Migrate and deploy**。各 Agent 在本地准备新身份，并用旧密钥签名证明。全部节点就绪后，Controller 一次切换节点公钥和旧签名密钥，重新加密托管证书并触发热加载。节点注册令牌保持不变。下发未确认时可点 **Retry delivery**，不会重复轮换或执行远程系统命令。
-4. 已有 P-256 ACME 账户通过重新注册切换为 P-384：Controller 生成新的 P-384 账户密钥，使用现有 EAB 凭据（CA 要求时）注册新账户，确认后原子替换 `ACME_ACCOUNT_JWK`，清理 `_acme_rollover` 暂存状态，并尝试停用旧账户。请先完成或取消进行中的订单。旧账户停用失败不会阻止切换，会在结果中提示。失败时会显示 CA 的原始错误响应。
-5. 重新注册会复用并保留现有 EAB 凭据（`ACME_EAB_KEY_ID`、`ACME_EAB_HMAC_KEY`），不需要手工删除账户密钥或 `_acme_rollover`；向导会自动替换或清理。如果也要更换 EAB，请先在 **Certificates → ZeroSSL** 重新生成或覆盖，生成新 EAB 会覆盖当前保存的密钥对。
-6. 默认等续期再替换站点证书。勾选 **Reissue now** 可立即发起 DNS-01 验证、签发并下发。ZeroSSL 会复用已有凭据。新账户尚无 EAB 时，先保存邮箱，再在向导中确认 ZeroSSL 条款即可自动注册。EAB 信息不完整时请先在 **Certificates** 核对。
+4. ACME 账户迁移是独立的手动操作：**Certificates → Re-register ACME account**。Controller 使用新的 P-384 密钥创建新账户（CA 要求时使用保存的 EAB 凭据），向 CA 确认成功后才会保存为 `ACME_ACCOUNT_JWK`。不走 `keyChange`，不后台重试，也不自动停用旧账户。注册或保存失败时会保留旧密钥、不停用旧账户，续期和 Reissue 继续可用，并显示失败步骤和 CA 原始响应。
+5. 重新注册会复用并保留现有 EAB 凭据（`ACME_EAB_KEY_ID`、`ACME_EAB_HMAC_KEY`）。如果也要更换 EAB，请先在 **Certificates → ZeroSSL** 重新生成或覆盖；新凭据会覆盖当前保存的密钥对。重新注册前请先完成或取消进行中的订单。
+6. 仍带有旧版 `keyChange` 遗留 `_acme_rollover` 记录的部署，可在 **Review P-384 migration → Resolve legacy ACME state** 执行一次恢复：Controller 会确认 CA 认的是当前保存的密钥还是暂存的候选密钥，确认后再更新或清理，并删除暂存记录。正常续期不依赖这条记录。
+7. 默认等续期再替换站点证书。勾选 **Reissue now** 可立即发起 DNS-01 验证、签发并下发。ZeroSSL 会复用已有凭据。新账户尚无 EAB 时，先保存邮箱，再在向导中确认 ZeroSSL 条款即可自动注册。EAB 信息不完整时请先在 **Certificates** 核对。
 
-执行期间请保持向导打开。节点迁移、账户重新注册和证书签发分别保存进度。中断后可重新检查当前状态，在 **Certificates** 查看未完成订单。后续步骤失败不会撤销已经完成的步骤。
+执行期间请保持向导打开。节点迁移、ACME 账户重新注册和证书签发分别保存进度。中断后可重新检查当前状态，在 **Certificates** 查看未完成订单。后续步骤失败不会撤销已经完成的步骤。
 
 `config pending` 表示 Controller 正等待确认。只有 Agent 确认已下载最新配置且运行中的设置仍需重启才会显示 `restart required`。仅编辑展示信息或同步 DNS 无需重启。
 

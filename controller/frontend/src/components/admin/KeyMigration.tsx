@@ -31,9 +31,9 @@ const reasons: Record<string,string> = {
   account_unconfirmed: "The new ACME account could not be confirmed at the CA. Retry before renewal.",
 };
 
-function failureText(result: KeyMigrationResult): string {
+export function failureText(result: KeyMigrationResult): string {
   const message = result.reason || reasons[result.status] || result.status;
-  const lines = [message];
+  const lines = [result.step ? `${result.step}: ${message}` : message];
   if (result.pending?.length) lines.push(result.pending.join(", "));
   if (result.error?.response && !message.includes(result.error.response)) {
     lines.push(`CA response: ${result.error.response}`);
@@ -46,7 +46,6 @@ export function KeyMigration(props: Props) {
   const [busy, setBusy] = useState(false);
   const [plan, setPlan] = useState<MigrationPlan>();
   const [secrets, setSecrets] = useState<AdminRuntimeSecret[]>([]);
-  const [roll, setRoll] = useState(false);
   const [issue, setIssue] = useState(false);
   const [terms, setTerms] = useState(false);
   const [domains, setDomains] = useState<string[]>([]);
@@ -69,8 +68,25 @@ export function KeyMigration(props: Props) {
       const [snapshot, keys, certs] = await Promise.all([reviewKeyMigration(), listAdminRuntimeSecrets(), listAdminCertificates()]);
       setPlan(snapshot); setSecrets(keys); setDomains(certs.managed_domains);
       setPendingOrder(!!certs.pending_order?.pending);
-      setRoll(snapshot.accountPending || props.enabled && !certs.pending_order?.pending && keys.some(k => k.key === "ACME_ACCOUNT_JWK" && k.curve === "P-256"));
     } catch (err) { log(String(err)); } finally { setBusy(false); }
+  }
+
+  async function recoverLegacy() {
+    if (busy || !plan) return;
+    setBusy(true);
+    try {
+      const result = await runKeyMigration("recover_legacy");
+      if (result.status === "cleared" || result.status === "restored_candidate" || result.status === "none") {
+        log(result.message || result.status);
+      } else {
+        log(failureText(result));
+      }
+    } catch (err) {
+      log(String(err));
+    } finally {
+      try { (await listAdminRuntimeSecrets()).forEach(props.onSecret); } catch { log("Refresh to check current keys."); }
+      props.onRefresh(); setBusy(false);
+    }
   }
 
   async function run(deliveryOnly: boolean) {
@@ -87,15 +103,6 @@ export function KeyMigration(props: Props) {
         }
         log(deliveryOnly ? "Node delivery complete." : "Node and signing keys are current.");
         if (deliveryOnly) return;
-      }
-      if (roll) {
-        log("Registering the new ACME account…");
-        const result = await runKeyMigration("account");
-        if (!["applied", "current"].includes(result.status)) { log(failureText(result)); return; }
-        log(result.mode === "reregister"
-          ? "ACME account re-registered and confirmed with P-384."
-          : "ACME account confirmed with P-384.");
-        if (result.warning) log(result.warning);
       }
       if (register) {
         const saved = await registerZeroSSLEAB(props.email, true);
@@ -146,15 +153,14 @@ export function KeyMigration(props: Props) {
           {blocked && <p role="alert">Resolve pending configuration first on {plan.nodes.filter(n => n.pending).map(n => n.name).join(", ")}.</p>}
           {(props.enabled || plan.accountPending) && <div className="space-y-2 border-t pt-3">
             <p><strong>ACME</strong> · {zero ? "ZeroSSL" : props.provider} · {account?.curve ?? "New account"}</p>
+            {plan.accountPending && <div className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3">
+              <p role="alert">A legacy _acme_rollover state from an older keyChange attempt is present. Renewal and Reissue use ACME_ACCOUNT_JWK normally, but resolve this once to confirm which key the CA accepts and clear the staged state.</p>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void recoverLegacy()}>Resolve legacy ACME state</Button>
+            </div>}
+            {!plan.accountPending && account?.curve === "P-256" && <p className="text-xs text-muted-foreground">
+              The ACME account still uses P-256. Use Certificates → Re-register ACME account to create a new P-384 account; this wizard does not use keyChange or background retries.
+            </p>}
             {pendingOrder ? <p>Complete the active order in Certificates before migrating ACME.</p> : <>
-              {plan.accountPending && <p role="alert">An interrupted ACME account migration is pending. Resuming will reuse the saved P-384 candidate, recover or register the account, and clear the staged state.</p>}
-              {!plan.accountPending && account?.curve === "P-256" && <label className="flex gap-2"><input type="checkbox" checked={roll} onChange={e => setRoll(e.target.checked)} />Re-register the ACME account with a new P-384 key (replaces ACME_ACCOUNT_JWK).</label>}
-              {!plan.accountPending && account?.curve === "P-256" && <div className="space-y-1 text-xs text-muted-foreground">
-                <p>A new ACME account is created with the provider and confirmed before switching. Existing certificates stay active.</p>
-                <p>Replaced: ACME_ACCOUNT_JWK · Cleared: _acme_rollover · Old account: deactivated when supported.</p>
-                <p>Kept: EAB credentials (ACME_EAB_KEY_ID / ACME_EAB_HMAC_KEY). To replace EAB too, use Certificates → ZeroSSL → Register + generate EAB first; that overwrites the current pair.</p>
-              </div>}
-              {!plan.accountPending && account?.curve === "P-256" && (zero && (!props.eabID || !eab)) && <p role="alert">ZeroSSL requires saved EAB credentials before a new account can be registered. Save or generate EAB credentials in Certificates first.</p>}
               <label className="flex gap-2"><input type="checkbox" disabled={!props.enabled || !domains.length} checked={issue} onChange={e => setIssue(e.target.checked)} />Reissue now using DNS-01 and deploy to nodes. Otherwise wait for renewal.</label>
               {issue && <p className="break-all text-muted-foreground">{domains.join(", ")}</p>}
               {partial && <p role="alert">Incomplete EAB pair. Check Certificates before issuing.</p>}
@@ -169,7 +175,7 @@ export function KeyMigration(props: Props) {
           <Button variant="outline" disabled={busy} onClick={() => setOpen(false)}>Close</Button>
           {!messages.length && plan && !change && plan.nodes.length > 0 &&
             <Button variant="outline" disabled={busy} onClick={() => run(true)}>Retry delivery</Button>}
-          {!messages.length ? <Button onClick={() => run(false)} disabled={busy || !plan || blocked || partial || (register && (!terms || !props.email)) || (!change && !roll && !issue)}>Migrate and deploy</Button> :
+          {!messages.length ? <Button onClick={() => run(false)} disabled={busy || !plan || blocked || partial || (register && (!terms || !props.email)) || (!change && !issue)}>Migrate and deploy</Button> :
             retry ? <Button disabled={busy} onClick={() => run(true)}>Retry delivery</Button> :
               <Button variant="outline" disabled={busy} onClick={review}>Review again</Button>}
         </DialogFooter>

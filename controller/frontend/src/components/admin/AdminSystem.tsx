@@ -37,7 +37,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { KeyMigration } from "./KeyMigration";
+import { failureText, KeyMigration } from "./KeyMigration";
 import { AdminDNS } from "./AdminDNS";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { CertificateReissueDialog } from "./CertificateReissueDialog";
@@ -46,11 +46,13 @@ import { cn } from "@/lib/utils";
 import {
   AdminCertificateActionError,
   importAdminCertificate,
+  listAdminRuntimeSecrets,
   saveAdminProjectSetting,
   saveAdminRuntimeSecret,
   generateAdminRuntimeSecret,
   resetAdminProjectSetting,
   registerZeroSSLEAB,
+  runKeyMigration,
   syncAdminCertificates,
 } from "@/lib/api";
 
@@ -144,6 +146,9 @@ export function AdminSystem(props: Props) {
     expiresAt: "",
   });
   const [certificateDebug, setCertificateDebug] = useState<AdminCertificateDebug | null>(null);
+  const [reregisterOpen, setReregisterOpen] = useState(false);
+  const [acmeAccountMessage, setAcmeAccountMessage] = useState("");
+  const [acmeAccountError, setAcmeAccountError] = useState("");
   const setting = (key: string) => settings.find((item) => item.key === key);
   const secret = (key: string) => secrets.find((item) => item.key === key);
   const activeChallenge = challenges.find(c => c.value === setting("CHALLENGE_PROVIDER")?.value) ?? challenges[0];
@@ -190,6 +195,34 @@ export function AdminSystem(props: Props) {
     },
     last_action: certificateDebug,
   };
+
+  async function reregisterACMEAccount() {
+    if (props.busy) return;
+    props.setBusy("acme:reregister");
+    setAcmeAccountMessage("");
+    setAcmeAccountError("");
+    try {
+      const result = await runKeyMigration("account");
+      if (!["applied", "current"].includes(result.status)) {
+        const text = failureText(result);
+        setAcmeAccountError(text);
+        props.onError(text);
+        return;
+      }
+      try { (await listAdminRuntimeSecrets()).forEach(props.onUpdateSecret); } catch { /* refresh will retry */ }
+      const message = result.status === "current"
+        ? "The ACME account already uses a P-384 key."
+        : "ACME account re-registered with a P-384 key.";
+      setAcmeAccountMessage(message);
+      props.onSaved(message);
+    } catch (error) {
+      const text = error instanceof Error ? error.message : "Unable to re-register the ACME account";
+      setAcmeAccountError(text);
+      props.onError(text);
+    } finally {
+      props.setBusy("");
+    }
+  }
 
   async function runCertificateAction(action: "sync") {
     props.setBusy(`cert:${action}`);
@@ -339,6 +372,35 @@ export function AdminSystem(props: Props) {
               ) : null}
             </CardContent>
           </Card>
+
+          {acmeEnabled ? <Card>
+            <CardHeader>
+              <CardTitle className="text-base">ACME account key</CardTitle>
+              <CardDescription>Re-register a new ACME account with a P-384 key. This does not use keyChange or background retries.</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="flex items-center gap-2 text-sm">
+                <span className="text-muted-foreground">Current key</span>
+                <Badge variant={secret("ACME_ACCOUNT_JWK")?.curve === "P-384" ? "secondary" : "outline"}>
+                  {secret("ACME_ACCOUNT_JWK")?.curve ?? (secret("ACME_ACCOUNT_JWK")?.configured ? "unknown" : "not configured")}
+                </Badge>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                The new key is saved only after registration and confirmation succeed. If anything fails, the old key is kept, the old account is not deactivated, and renewal/Reissue keep working.
+                Saved EAB credentials (ACME_EAB_KEY_ID / ACME_EAB_HMAC_KEY) are reused; to replace EAB too, use Register + generate EAB first, which overwrites the current pair.
+              </p>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!!props.busy || !secret("ACME_ACCOUNT_JWK")?.configured || secret("ACME_ACCOUNT_JWK")?.curve === "P-384"}
+                onClick={() => setReregisterOpen(true)}
+              >
+                Re-register ACME account
+              </Button>
+              {acmeAccountMessage && <p role="status" className="text-sm text-emerald-600 dark:text-emerald-400">{acmeAccountMessage}</p>}
+              {acmeAccountError && <p role="alert" className="whitespace-pre-wrap break-all rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">{acmeAccountError}</p>}
+            </CardContent>
+          </Card> : null}
 
           {!acmeEnabled ? (
             <Card>
@@ -525,6 +587,15 @@ export function AdminSystem(props: Props) {
         domains={managedDomains}
         onOpenChange={(open) => { if (!open) setCertificateAction(null); }}
         onDone={(msg) => { props.onSaved(msg); props.onRefreshCertificates(); }}
+      />
+      <ConfirmDialog
+        open={reregisterOpen}
+        onOpenChange={setReregisterOpen}
+        title="Re-register ACME account"
+        description="Creates a new ACME account with a P-384 key using the current provider settings. The new key is saved only after registration and confirmation succeed. The old account is not deactivated and existing certificates remain active. Saved EAB credentials are reused."
+        confirmPhrase="reregister"
+        confirmLabel="Re-register"
+        onConfirm={() => void reregisterACMEAccount()}
       />
       <ConfirmDialog
         open={certificateAction === "sync"}
