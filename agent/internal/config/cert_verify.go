@@ -1,11 +1,12 @@
 package config
 
 import (
-	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"time"
+
+	"hlg/internal/signing"
 )
 
 var (
@@ -46,7 +47,7 @@ func VerifySignedCertificateBundle(bundle CertificateBundle, configBundle Signed
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(publicKey, payload, signature) {
+	if !signing.Verify(publicKey, payload, signature) {
 		return ErrCertBundleSignature
 	}
 	return nil

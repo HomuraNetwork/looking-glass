@@ -736,6 +736,8 @@ function NodeStateBadges({ node, check }: { node: AdminNode; check?: AdminNodeCh
   // The node is out of sync when the config it confirmed serving trails the
   // current revision the controller has (e.g. a change it has not pulled yet).
   const configPending = (node.config_applied_version ?? 0) < node.config_version;
+  const restart = node.config_staged_version === node.config_version;
+  const versions = `Running: ${node.config_applied_version || "unknown"} · Latest: ${node.config_version}`;
   return (
     <div className="flex flex-wrap gap-1">
       {node.update_available && (
@@ -758,8 +760,8 @@ function NodeStateBadges({ node, check }: { node: AdminNode; check?: AdminNodeCh
       {node.maintenance && <Badge variant="destructive" className="text-xs">maint</Badge>}
       <CertificateBadge certificate={node.certificate} />
       {configPending && (
-        <Badge variant="outline" className="text-xs border-warning/50 text-warning" title="The node has not confirmed the latest config yet">
-          config pending
+        <Badge variant="outline" className="text-xs border-warning/50 text-warning" title={restart ? `${versions} · Restart the agent to apply the downloaded config` : versions}>
+          {restart ? "restart required" : "config pending"}
         </Badge>
       )}
       {check && (

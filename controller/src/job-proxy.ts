@@ -10,7 +10,7 @@ import { getRuntimeJWK } from "./runtime-secrets";
 import { nodeOrigin, nodeURL } from "./node-transport";
 import { relaxedIPMatch, verifyLiveSessionToken } from "./session-token";
 import { consumeRateLimit } from "./rate-limit";
-import { base64URLToBytes, kidFromJWK, signCompact } from "./signing";
+import { base64URLToBytes, kidFromJWK, signCompact, verifyBytes } from "./signing";
 import { compactTracerouteHop, parseTracerouteHop, type TracerouteHop } from "./traceroute";
 import type { Env } from "./config";
 import type { ProxiedSocket, SqlDatabase, SocketRuntime, TcpRuntime } from "./runtime";
@@ -907,19 +907,7 @@ export async function agentTokenForJobProxy(
   const payload = base64URLToBytes(payloadPart);
   const signature = base64URLToBytes(signaturePart);
   const jwk = await getRuntimeJWK(env.DB, "LG_TOKEN_SIGN_JWK");
-  const verifyKey = await crypto.subtle.importKey(
-    "jwk",
-    { kty: jwk.kty, crv: jwk.crv, x: jwk.x },
-    { name: "Ed25519" } as AlgorithmIdentifier,
-    false,
-    ["verify"],
-  );
-  const ok = await crypto.subtle.verify(
-    { name: "Ed25519" } as AlgorithmIdentifier,
-    verifyKey,
-    signature as unknown as BufferSource,
-    payload as unknown as BufferSource,
-  );
+  const ok = await verifyBytes(payload, signature, jwk).catch(() => false);
   if (!ok) throw new Error("bad_signature");
 
   const claims = JSON.parse(new TextDecoder().decode(payload)) as Record<string, unknown>;

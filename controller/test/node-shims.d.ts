@@ -6,6 +6,7 @@ declare module "node:fs" {
 declare module "node:os" { export function tmpdir(): string; }
 declare module "node:path" { export function join(...parts: string[]): string; }
 declare module "node:child_process" {
+  export function execFileSync(file: string, args: string[], options: { input: Uint8Array; encoding: "utf8"; stdio: string }): string;
   export function execFileSync(file: string, args: string[], options?: { cwd?: string; env?: Record<string, string | undefined>; stdio?: string; timeout?: number }): Uint8Array;
 }
 declare const process: { cwd(): string; env: Record<string, string | undefined> };

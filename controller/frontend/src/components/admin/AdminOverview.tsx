@@ -39,7 +39,7 @@ export function AdminOverview({ nodes, secrets, settings, dnsConfigured, onSecti
   const checklist: ChecklistItem[] = [
     {
       label: "Signing keys",
-      description: "Token, config & admin Ed25519 keys",
+      description: "Token, config & admin signing keys",
       done: secretOk("LG_TOKEN_SIGN_JWK") && secretOk("LG_CONFIG_SIGN_JWK") && secretOk("LG_ADMIN_SIGN_JWK"),
       section: "system",
       systemTab: "keys",

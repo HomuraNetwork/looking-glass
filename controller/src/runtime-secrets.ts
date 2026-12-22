@@ -2,10 +2,10 @@ import { ServiceConfigError } from "./config";
 import type { SqlDatabase } from "./runtime";
 
 export const RUNTIME_SECRET_DEFINITIONS = [
-  { key: "LG_TOKEN_SIGN_JWK", label: "Token Signing JWK", can_generate: true, format: "ed25519_jwk" },
-  { key: "LG_CONFIG_SIGN_JWK", label: "Config Signing JWK", can_generate: true, format: "ed25519_jwk" },
-  { key: "LG_ADMIN_SIGN_JWK", label: "Admin Signing JWK", can_generate: true, format: "ed25519_jwk" },
-  { key: "ACME_ACCOUNT_JWK", label: "ACME Account JWK", can_generate: true, format: "p256_jwk" },
+  { key: "LG_TOKEN_SIGN_JWK", label: "Token Signing JWK", can_generate: true, format: "signing_jwk" },
+  { key: "LG_CONFIG_SIGN_JWK", label: "Config Signing JWK", can_generate: true, format: "signing_jwk" },
+  { key: "LG_ADMIN_SIGN_JWK", label: "Admin Signing JWK", can_generate: true, format: "signing_jwk" },
+  { key: "ACME_ACCOUNT_JWK", label: "ACME Account JWK", can_generate: true, format: "acme_jwk" },
   { key: "ACME_EAB_HMAC_KEY", label: "ACME EAB HMAC Key", can_generate: false, format: "string" },
   { key: "CLOUDFLARE_DNSUPDATE_API_KEY", label: "Cloudflare DNS Token", can_generate: false, format: "string" },
   { key: "TURNSTILE_SECRET_KEY", label: "Turnstile Secret Key", can_generate: false, format: "string" },
@@ -13,7 +13,7 @@ export const RUNTIME_SECRET_DEFINITIONS = [
   key: string;
   label: string;
   can_generate: boolean;
-  format: "ed25519_jwk" | "p256_jwk" | "string";
+  format: "signing_jwk" | "acme_jwk" | "string";
 }>;
 
 export const RUNTIME_SECRET_KEYS = RUNTIME_SECRET_DEFINITIONS.map((definition) => definition.key);
@@ -25,6 +25,7 @@ export interface RuntimeSecretStatus {
   label: string;
   configured: boolean;
   source: RuntimeSecretSource;
+  curve?: "Ed25519" | "P-256" | "P-384";
   can_generate: boolean;
 }
 
@@ -51,69 +52,64 @@ export async function getRuntimeSecret(db: SqlDatabase | undefined, key: Runtime
 export async function getRuntimeJWK(db: SqlDatabase | undefined, key: Extract<RuntimeSecretKey, "LG_TOKEN_SIGN_JWK" | "LG_CONFIG_SIGN_JWK" | "LG_ADMIN_SIGN_JWK">): Promise<JsonWebKey> {
   const value = await getRuntimeSecret(db, key);
   if (!value) throw new ServiceConfigError(key);
-  return parseEd25519PrivateJWK(value, key);
+  return parseSigningJWK(value, key);
 }
 
+// Only return the public curve name, never the stored JWK or opaque secrets.
+const statusSQL = `SELECT key, CASE WHEN key LIKE '%_JWK' AND json_valid(value)
+  THEN json_extract(value, '$.crv') END AS curve FROM runtime_secrets`;
+type SecretRow = { key: RuntimeSecretKey; curve?: string };
+
 export async function listRuntimeSecretStatus(db: SqlDatabase | undefined): Promise<RuntimeSecretStatus[]> {
-  let d1Keys = new Set<string>();
+  const stored = new Map<RuntimeSecretKey, SecretRow>();
   if (db) {
-    try {
-      const rows = await db.prepare("SELECT key FROM runtime_secrets").all<{ key: RuntimeSecretKey }>();
-      d1Keys = new Set(rows.results.map((row) => row.key));
-    } catch {
-      d1Keys = new Set();
-    }
+    const rows = await db.prepare(statusSQL).all<SecretRow>();
+    for (const row of rows.results) stored.set(row.key, row);
   }
-  return RUNTIME_SECRET_DEFINITIONS.map((definition) => runtimeSecretStatusFromSource(definition.key, d1Keys.has(definition.key)));
+  return RUNTIME_SECRET_DEFINITIONS.map(({ key }) => runtimeSecretStatusFromSource(key, stored.get(key)));
 }
 
 export async function runtimeSecretStatus(db: SqlDatabase | undefined, key: RuntimeSecretKey): Promise<RuntimeSecretStatus> {
-  let hasD1Value = false;
-  if (db) {
-    try {
-      const row = await db.prepare("SELECT key FROM runtime_secrets WHERE key = ?").bind(key).first<{ key: string }>();
-      hasD1Value = Boolean(row?.key);
-    } catch {
-      hasD1Value = false;
-    }
-  }
-  return runtimeSecretStatusFromSource(key, hasD1Value);
+  const row = await db?.prepare(`${statusSQL} WHERE key = ?`).bind(key).first<SecretRow>();
+  return runtimeSecretStatusFromSource(key, row ?? undefined);
 }
 
 export async function setRuntimeSecret(db: SqlDatabase, key: RuntimeSecretKey, value: string): Promise<void> {
   const normalized = validateRuntimeSecretValue(key, value);
-  await db
+  const save = db
     .prepare(
       `INSERT INTO runtime_secrets (key, value, updated_at)
        VALUES (?, ?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
     )
-    .bind(key, normalized, Math.floor(Date.now() / 1000))
-    .run();
+    .bind(key, normalized, Math.floor(Date.now() / 1000));
+  if (definitionForKey(key)?.format === "signing_jwk") {
+    // Keysets are part of the running configuration. Publish the revision
+    // and key atomically so an agent cannot confirm a revision with old keys.
+    const bump = db.prepare(
+      `UPDATE nodes SET config_version = config_version + 1
+       WHERE agent_public_key IS NOT NULL AND EXISTS (
+         SELECT 1 FROM runtime_secrets WHERE key = ? AND value IS NOT ?
+       )`,
+    ).bind(key, normalized);
+    await db.batch([bump, save]);
+  } else {
+    await save.run();
+  }
 }
 
 export async function generateRuntimeSecretValue(key: RuntimeSecretKey): Promise<string> {
   const definition = definitionForKey(key);
   if (!definition?.can_generate) throw new Error("secret_not_generatable");
-  if (definition.format === "p256_jwk") return generateP256PrivateJWK();
-  if (definition.format !== "ed25519_jwk") throw new Error("secret_not_generatable");
-  const keyPair = await crypto.subtle.generateKey({ name: "Ed25519" } as AlgorithmIdentifier, true, ["sign", "verify"]);
-  const privateKey = "privateKey" in keyPair ? keyPair.privateKey : keyPair;
-  const jwk = await crypto.subtle.exportKey("jwk", privateKey);
-  return JSON.stringify({
-    crv: "Ed25519",
-    d: jwk.d,
-    x: jwk.x,
-    kty: "OKP",
-  });
+  return generateP384PrivateJWK();
 }
 
 export function validateRuntimeSecretValue(key: RuntimeSecretKey, value: string): string {
   const normalized = value.trim();
   if (!normalized) throw new Error("secret_value_required");
   const definition = definitionForKey(key);
-  if (definition?.format === "ed25519_jwk") parseEd25519PrivateJWK(normalized, key);
-  if (definition?.format === "p256_jwk") parseP256PrivateJWK(normalized, key);
+  if (definition?.format === "signing_jwk") parseSigningJWK(normalized, key);
+  if (definition?.format === "acme_jwk") parseAccountJWK(normalized, key);
   return normalized;
 }
 
@@ -121,13 +117,15 @@ export function isRuntimeSecretKey(value: string): value is RuntimeSecretKey {
   return (RUNTIME_SECRET_KEYS as readonly string[]).includes(value);
 }
 
-function runtimeSecretStatusFromSource(key: RuntimeSecretKey, hasD1Value: boolean): RuntimeSecretStatus {
+function runtimeSecretStatusFromSource(key: RuntimeSecretKey, row?: SecretRow): RuntimeSecretStatus {
+  const curve = row?.curve;
   const definition = definitionForKey(key);
   return {
     key,
     label: definition?.label ?? key,
-    configured: hasD1Value,
-    source: hasD1Value ? "d1" : "none",
+    configured: Boolean(row),
+    curve: curve === "P-384" || curve === "P-256" || curve === "Ed25519" ? curve : undefined,
+    source: row ? "d1" : "none",
     can_generate: definition?.can_generate === true,
   };
 }
@@ -136,9 +134,11 @@ function definitionForKey(key: RuntimeSecretKey) {
   return RUNTIME_SECRET_DEFINITIONS.find((definition) => definition.key === key);
 }
 
-function parseEd25519PrivateJWK(value: string, setting: string): JsonWebKey {
+function parseSigningJWK(value: string, setting: string): JsonWebKey {
   try {
     const jwk = JSON.parse(value) as JsonWebKey;
+    if (jwk.kty === "EC" && jwk.crv === "P-384" && typeof jwk.d === "string" &&
+        typeof jwk.x === "string" && typeof jwk.y === "string") return jwk;
     if (jwk.kty !== "OKP" || jwk.crv !== "Ed25519" || typeof jwk.d !== "string" || typeof jwk.x !== "string") {
       throw new Error("invalid_jwk");
     }
@@ -148,12 +148,12 @@ function parseEd25519PrivateJWK(value: string, setting: string): JsonWebKey {
   }
 }
 
-async function generateP256PrivateJWK(): Promise<string> {
-  const keyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+async function generateP384PrivateJWK(): Promise<string> {
+  const keyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-384" }, true, ["sign", "verify"]);
   const privateKey = "privateKey" in keyPair ? keyPair.privateKey : keyPair;
   const jwk = await crypto.subtle.exportKey("jwk", privateKey);
   return JSON.stringify({
-    crv: "P-256",
+    crv: "P-384",
     d: jwk.d,
     kty: "EC",
     x: jwk.x,
@@ -161,10 +161,10 @@ async function generateP256PrivateJWK(): Promise<string> {
   });
 }
 
-function parseP256PrivateJWK(value: string, setting: string): JsonWebKey {
+function parseAccountJWK(value: string, setting: string): JsonWebKey {
   try {
     const jwk = JSON.parse(value) as JsonWebKey;
-    if (jwk.kty !== "EC" || jwk.crv !== "P-256" || typeof jwk.d !== "string" || typeof jwk.x !== "string" || typeof jwk.y !== "string") {
+    if (jwk.kty !== "EC" || (jwk.crv !== "P-256" && jwk.crv !== "P-384") || typeof jwk.d !== "string" || typeof jwk.x !== "string" || typeof jwk.y !== "string") {
       throw new Error("invalid_jwk");
     }
     return jwk;

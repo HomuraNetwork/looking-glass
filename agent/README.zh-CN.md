@@ -213,7 +213,7 @@ Compose 会构建本地镜像 `hlg-agent:local`，加入 `NET_RAW`、`NET_ADMIN`
 
 ## TLS 证书
 
-Agent 自身提供 HTTPS。首次初始化时会生成自签名 ECDSA 证书，因此无需预先部署 Nginx 或 Caddy。
+Agent 自身提供 HTTPS。首次初始化时会生成自签名 ECDSA P-384 证书，因此无需预先部署 Nginx 或 Caddy。
 
 Controller 可下发 ACME 签发或手动导入的证书。Agent 将当前证书保存为数据目录中的 `tls.crt` 和 `tls.key`，并在新的 TLS 连接上加载更新后的证书，无需重新安装 Agent。
 
@@ -221,7 +221,7 @@ Controller 可下发 ACME 签发或手动导入的证书。Agent 将当前证书
 
 首次注册使用一次性 Init Token。注册成功后，Agent 保存独立的 Node ID 和 Node Token；配置同步、心跳和更新检查都使用节点身份完成。
 
-Controller 下发的运行配置使用 Ed25519 签名。Agent 验证签名后才接受配置，配置内容包括允许的测试类型、任务超时、输出上限、下载限制、iPerf3 会话与端口范围等。不要通过手工修改 `config.json` 绕过这些策略。
+Controller 下发的运行配置使用 ES384（兼容旧 Ed25519 密钥） 签名。Agent 验证签名后才接受配置，配置内容包括允许的测试类型、任务超时、输出上限、下载限制、iPerf3 会话与端口范围等。不要通过手工修改 `config.json` 绕过这些策略。
 
 Agent 执行任务前还会重新检查目标地址。启用私网保护时，私网地址、无法解析的目标以及不符合地址族要求的目标会被拒绝。
 
@@ -234,7 +234,7 @@ hlg-agent upgrade --check
 sudo hlg-agent upgrade
 ```
 
-更新描述包含 Build ID、目标架构、文件大小、SHA-256、Node ID、有效期和 Ed25519 签名。Agent 完成全部校验后才会原子替换当前二进制并重启服务；如果重启失败，会恢复备份版本。
+更新描述包含 Build ID、目标架构、文件大小、SHA-256、Node ID、有效期和 ES384（兼容旧 Ed25519 密钥） 签名。Agent 完成全部校验后才会原子替换当前二进制并重启服务；如果重启失败，会恢复备份版本。
 
 重新安装当前 Build：
 

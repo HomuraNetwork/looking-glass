@@ -1083,3 +1083,50 @@ type failingTransport struct{}
 func (failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("no network in tests")
 }
+
+func TestStartupReportsServingRevisionBeforeFirstPoll(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	received := make(chan bool, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var report struct {
+			Type    string
+			Version int64
+		}
+		received <- r.Method == "POST" && r.URL.Path == "/_lg/control/sync" && r.URL.Query().Get("node") == "edge" &&
+			r.Header.Get("Authorization") == "Bearer test" && json.NewDecoder(r.Body).Decode(&report) == nil &&
+			report.Type == "config_applied" && report.Version == 7
+	}))
+	defer srv.Close()
+	cfg := config.Config{Controller: srv.URL, NodeID: "edge", NodeToken: "test", RemoteBundle: &config.SignedBundle{NodeID: "edge", Version: 7}}
+	runner := newSyncRunner(cfg, &config.SignedBundle{NodeID: "edge", Version: 8}, certstore.New(t.TempDir()), &publicIPState{})
+	go startControllerSync(ctx, runner, cfg)
+	select {
+	case ok := <-received:
+		if !ok {
+			t.Fatal("did not confirm the startup revision")
+		}
+	case <-ctx.Done():
+		t.Fatal("no confirmation before first poll")
+	}
+}
+
+func TestConfigRequiresRestartOnlyForServingChanges(t *testing.T) {
+	active := config.SignedBundle{NodeID: "edge", Version: 1, Domain: "node.example", ConfigKID: "v1"}
+	next := active
+	next.Version++
+	next.PublicIPv4 = "192.0.2.10"
+	next.IssuedAt++
+	if !sameServingConfig(&active, &next) {
+		t.Fatal("live address update should not require restart")
+	}
+	next.Limits.IperfPortMin++
+	if sameServingConfig(&active, &next) {
+		t.Fatal("staged limits must not be acknowledged")
+	}
+	next = active
+	next.ConfigKID = "v2"
+	if sameServingConfig(&active, &next) {
+		t.Fatal("a staged signing key must not be acknowledged")
+	}
+}

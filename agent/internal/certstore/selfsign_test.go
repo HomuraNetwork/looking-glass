@@ -1,6 +1,8 @@
 package certstore
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -219,8 +221,12 @@ func TestEnsureSelfSignedUsesECDSA(t *testing.T) {
 	if block == nil {
 		t.Fatal("no key PEM block")
 	}
-	if _, err := x509.ParsePKCS8PrivateKey(block.Bytes); err != nil {
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
 		t.Fatalf("expected PKCS8 (ECDSA) key, got: %v", err)
+	}
+	if key, ok := parsed.(*ecdsa.PrivateKey); !ok || key.Curve != elliptic.P384() {
+		t.Fatal("expected a P-384 TLS key")
 	}
 	if _, err := tls.LoadX509KeyPair(certPath, keyPath); err != nil {
 		t.Fatal(err)

@@ -2,7 +2,7 @@ package server
 
 import (
 	"bytes"
-	"crypto/ed25519"
+	"crypto"
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
@@ -11,12 +11,13 @@ import (
 	"strconv"
 	"time"
 
+	"hlg/internal/signing"
 	"hlg/internal/token"
 )
 
 type AdminVerifierConfig struct {
 	NodeID     string
-	PublicKeys map[string]ed25519.PublicKey
+	PublicKeys map[string]crypto.PublicKey
 	NonceCache *token.NonceCache
 	Now        func() time.Time
 	Window     time.Duration
@@ -90,7 +91,7 @@ func (v *AdminVerifier) Verify(r *http.Request, body []byte) error {
 	// agent would reject iperf event streams). A failed signature is rejected
 	// unconditionally.
 	input := v.signatureInput(r, r.URL.Path, timestamp, nonce, bodyHash)
-	if !ed25519.Verify(pub, []byte(input), signature) {
+	if !signing.Verify(pub, []byte(input), signature) {
 		return token.ErrBadSignature
 	}
 	// Consume the nonce only after the signature has authenticated the

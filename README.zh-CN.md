@@ -177,7 +177,7 @@ pnpm build:cf
 
 - Node.js 26.12.1 或更高版本
 - pnpm 12.7
-- Go 1.26.10 或更高版本（推荐 Go 1.27.3）
+- Go 1.26.12 或更高版本（推荐 Go 1.27.5）
 - Docker 和 Docker Buildx
 - Cloudflare Account、D1 数据库，以及具有 Workers 和 D1 编辑权限的 API Token
 
@@ -227,6 +227,16 @@ Controller 支持集中管理 Agent TLS 证书，包括：
 - Agent 自签名证书
 - 手动导入证书
 - 使用 DNS-01 的 ACME 自动签发和续期
+
+### 存量部署的密钥迁移
+
+新生成的自签名证书和新发起的 ACME 证书请求使用 ECDSA P-384。现有证书继续使用，续期时生成新的站点密钥。手工导入的证书仍需手工替换。新 ACME 账户使用 P-384，已有 P-256 账户保持原身份。新建账户前请确认 CA 支持 ES384。直接替换账户密钥不会执行 ACME 账户密钥轮换协议。
+
+1. 先更新 Controller，保留三把签名密钥，升级所有 Agent。旧 Agent 无法验证 ES384 签名的配置和更新包。
+2. 在后台查看各把签名密钥的曲线。安排维护窗口，明确确认后重新生成旧 Ed25519 签名密钥，在 Controller 可达时重启各 Agent。轮换会使原有令牌失效，可能短暂中断管理操作。核对运行版本后再进行后续升级。
+3. 已有证书分发密钥继续与原节点配对。迁移旧 P-256 接收密钥时，先停止旧服务并安全备份数据，使用新 Init Token 和空数据目录重新初始化同一节点，确认托管证书下发成功。重新初始化会替换旧节点令牌。
+
+`config pending` 表示 Controller 正等待确认。只有 Agent 确认已下载最新配置且运行中的设置仍需重启才会显示 `restart required`。仅编辑展示信息或同步 DNS 无需重启。
 
 > [!NOTE]
 > Cloudflare Workers 环境下访问 Let's Encrypt ACME 服务会发生连接错误，无法完成自动签发。可以改用 ZeroSSL（支持通过邮箱申请 EAB 凭据）、Google Trust Services 或自定义 ACME 服务。也可以继续使用 Agent 自签名证书，或在 `/admin` 中手动导入证书。
@@ -333,7 +343,7 @@ LG_BUILD_ID="$(git log -1 --format=%h -- agent 2>/dev/null || echo latest)" \
 | Self-hosted Deployment | Docker |
 | Self-hosted Database | SQLite（`node:sqlite`） |
 | Agent Communication | HTTPS / TLS |
-| Configuration / Update Signing | Ed25519 |
+| 配置与升级签名 | ES384（兼容已有 Ed25519 密钥） |
 | Certificate Management | ACME / DNS-01 |
 | MTR ASN Lookup | Team Cymru Bulk Whois |
 | Route Testing | Ping / Traceroute / MTR / NextTrace |

@@ -79,6 +79,7 @@ export interface AdminNode extends PublicNode {
   config_version: number;
   /** Config version the agent last confirmed serving; compare with config_version. */
   config_applied_version?: number;
+  config_staged_version?: number;
   /** Build timestamp the agent last reported (its own build identity). */
   build_id?: string | null;
   /** True when the node's reported build predates the distributed one. */
@@ -188,6 +189,7 @@ export interface AdminDNSSettings {
 }
 
 export interface AdminRuntimeSecret {
+  curve?: "Ed25519" | "P-256" | "P-384";
   key: string;
   label: string;
   configured: boolean;

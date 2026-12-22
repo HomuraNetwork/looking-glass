@@ -3,7 +3,7 @@ import { listAdminNodes } from "./db";
 import { deleteDNSRecord, upsertDNSRecord } from "./dns";
 import { getDNSSettings, DNSSettings } from "./dns-settings";
 import { getBooleanProjectSetting, getStringProjectSetting } from "./project-settings";
-import { getRuntimeSecret, setRuntimeSecret, generateRuntimeSecretValue } from "./runtime-secrets";
+import { getRuntimeSecret, readRuntimeSecretStrict, setRuntimeSecret, generateRuntimeSecretValue } from "./runtime-secrets";
 import { storeNodeCertificateBundle, activeManagedCertificateBundles, findCertificateBundleForDomain } from "./certificates";
 import { acquireTaskLock, releaseTaskLock } from "./task-lock";
 import { FlattenedSign, importJWK } from "jose";
@@ -491,7 +491,9 @@ export function managedCertificateDomains(settings: DNSSettings): string[] {
 }
 
 async function newACMEClient(env: Env, directoryURL: string, fetcher: typeof fetch): Promise<ACMEClient> {
-  let accountJWK = await getRuntimeSecret(env.DB, "ACME_ACCOUNT_JWK");
+  const account = await readRuntimeSecretStrict(env.DB, "ACME_ACCOUNT_JWK");
+  if (account.dbError) throw new ServiceConfigError("ACME_ACCOUNT_JWK");
+  let accountJWK = account.value;
   if (!accountJWK) {
     if (!env.DB) throw new ServiceConfigError("DB");
     accountJWK = await generateRuntimeSecretValue("ACME_ACCOUNT_JWK");
@@ -581,14 +583,14 @@ async function acmePost<T>(client: ACMEClient, url: string, payload: unknown, re
 async function acmeRequest(client: ACMEClient, url: string, payload: unknown, useJWK: boolean): Promise<Response> {
   const nonce = client.nonce || await newNonce(client);
   const protectedHeader: Record<string, unknown> = {
-    alg: "ES256",
+    alg: client.account.jwk.crv === "P-384" ? "ES384" : "ES256",
     nonce,
     url,
     ...(useJWK ? { jwk: client.account.publicJWK } : { kid: client.account.kid }),
   };
   const protectedPart = base64URLString(JSON.stringify(protectedHeader));
   const payloadPart = payload === null ? "" : base64URLString(JSON.stringify(payload));
-  const signature = await signES256(client.account.jwk, `${protectedPart}.${payloadPart}`);
+  const signature = await signAccountJWS(client.account.jwk, `${protectedPart}.${payloadPart}`);
   const response = await callFetch(client.fetcher, url, {
     method: "POST",
     headers: { "content-type": "application/jose+json" },
@@ -644,14 +646,15 @@ async function jwkThumbprint(jwk: JsonWebKey): Promise<string> {
   return base64URLBytes(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y })))));
 }
 
-async function signES256(jwk: JsonWebKey, signingInput: string): Promise<string> {
-  const key = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
-  const signature = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, new TextEncoder().encode(signingInput)));
+async function signAccountJWS(jwk: JsonWebKey, signingInput: string): Promise<string> {
+  if (jwk.crv !== "P-384" && jwk.crv !== "P-256") throw new Error("unsupported_acme_curve");
+  const key = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: jwk.crv }, false, ["sign"]);
+  const signature = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: jwk.crv === "P-384" ? "SHA-384" : "SHA-256" }, key, new TextEncoder().encode(signingInput)));
   return base64URLBytes(signature);
 }
 
 async function createCSR(domains: string[]): Promise<{ csrDERBase64URL: string; privateKeyPEM: string }> {
-  const keyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const keyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-384" }, true, ["sign", "verify"]);
   const privateKey = "privateKey" in keyPair ? keyPair.privateKey : keyPair;
   const publicKey = "publicKey" in keyPair ? keyPair.publicKey : keyPair;
   const spki = new Uint8Array(await crypto.subtle.exportKey("spki", publicKey));
@@ -667,8 +670,8 @@ async function createCSR(domains: string[]): Promise<{ csrDERBase64URL: string; 
     derContext0(derSeq(derOID("1.2.840.113549.1.9.14"), derSet(derSeq(derExtensionSAN(domains))))),
   );
   const criBuffer = cri.buffer.slice(cri.byteOffset, cri.byteOffset + cri.byteLength) as ArrayBuffer;
-  const rawSig = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, privateKey, criBuffer));
-  const csr = derSeq(cri, derSeq(derOID("1.2.840.10045.4.3.2")), derBitString(ecdsaRawToDER(rawSig)));
+  const rawSig = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-384" }, privateKey, criBuffer));
+  const csr = derSeq(cri, derSeq(derOID("1.2.840.10045.4.3.3")), derBitString(ecdsaRawToDER(rawSig)));
   return {
     csrDERBase64URL: base64URLBytes(csr),
     privateKeyPEM: pem("PRIVATE KEY", pkcs8),

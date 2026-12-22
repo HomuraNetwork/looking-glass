@@ -91,6 +91,19 @@ describe("AdminNodes check refresh", () => {  let root: Root | null = null;
     container?.remove();
   });
 
+  it("only requests restart for a confirmed download of the current revision", async () => {
+    async function render(applied: number, staged?: number) {
+      await act(async () => root?.render(createElement(AdminNodes, {
+        nodes: [node({ config_version: 4, config_applied_version: applied, config_staged_version: staged })],
+        dnsConfig, onDNSConfig: vi.fn(), onSaved: vi.fn(), onError: vi.fn(), onRefresh: vi.fn(), busy: "", setBusy: vi.fn(),
+      })));
+      return container?.textContent;
+    }
+    expect(await render(2, 3)).toContain("config pending");
+    expect(await render(2, 4)).toContain("restart required");
+    expect(await render(4, 4)).not.toMatch(/restart required|config pending/);
+  });
+
   it("reports a saved node before DNS and waits for confirmation before replacing a record", async () => {
     const plan = { internal_id: "edge01", version: 1, stale: [], create: true };
     const review = [{

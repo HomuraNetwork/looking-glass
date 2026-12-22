@@ -1,7 +1,7 @@
 import { Env } from "./config";
 import { autoAdvanceCertificateIssuance } from "./acme";
 import { recordDownloadUse } from "./audit";
-import { validateP256PublicKeyBase64URL } from "./certificate-encryption";
+import { validateEncryptionPublicKey } from "./certificate-encryption";
 import { syncManagedCertificateToNode } from "./certificates";
 import { enrolledFeatures, getAdminNode, getAdminNodeBySlug } from "./db";
 import { buildSignedConfig } from "./enroll";
@@ -10,7 +10,7 @@ import { workerError, workerWarn } from "./log";
 import { bearerToken, consumeNodeInitToken, issueNodeToken, validateNodeInitToken, validateNodeToken } from "./node-tokens";
 import { syncNodePublicIPs } from "./node-ip";
 import { recordNodeEvent } from "./node-events";
-import { validateEd25519PublicKeyBase64URL } from "./signing";
+import { validateSigningPublicKey } from "./signing";
 import type { AppRuntime } from "./app";
 
 interface NodeBootstrapRequest {
@@ -44,7 +44,26 @@ export async function handleNodeControlSync(request: Request, env: Env): Promise
   if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
   const auth = await authorizedNode(request, env);
   if (!auth) return json({ error: "invalid_node_token" }, { status: 401 });
-  const body = await readJSON<{ type?: string; link_id?: string; size?: string }>(request);
+  const body = await readJSON<{ type?: string; link_id?: string; size?: string; version?: number }>(request);
+  if (body.type === "config_applied" || body.type === "config_staged") {
+    if (!Number.isSafeInteger(body.version) || !body.version || body.version < 1) {
+      return json({ error: "invalid_config_version" }, { status: 400 });
+    }
+    if (body.type === "config_applied") {
+      await env.DB.prepare(
+        "UPDATE nodes SET config_applied_version = ?, last_seen_at = ? WHERE id = ? AND config_version = ?",
+      ).bind(body.version, Math.floor(Date.now() / 1000), auth.nodeID, body.version).run();
+    } else {
+      // One marker per node, visible only until this exact revision is applied or superseded.
+      await env.DB.prepare(
+        `INSERT INTO node_events (id, node_id, type, info, created_at)
+         SELECT ?, id, 'config_staged', ?, ? FROM nodes
+         WHERE id = ? AND config_version = ? AND COALESCE(config_applied_version, 0) < config_version
+         ON CONFLICT(id) DO UPDATE SET info = excluded.info, created_at = excluded.created_at`,
+      ).bind(`config_staged:${auth.nodeID}`, String(body.version), Math.floor(Date.now() / 1000), auth.nodeID, body.version).run();
+    }
+    return json({ ok: true });
+  }
   if (body.type !== "download_used") return json({ error: "invalid_sync_type" }, { status: 400 });
   const linkID = body.link_id?.trim() || "";
   const size = body.size?.trim() || "";
@@ -57,10 +76,10 @@ export async function handleNodeControlSync(request: Request, env: Env): Promise
 async function bootstrapNodeConfig(request: Request, env: Env): Promise<Response> {
   const db = env.DB!;
   const body = await readJSON<NodeBootstrapRequest>(request);
-  if (!(await validateEd25519PublicKeyBase64URL(body.agent_public_key || ""))) {
+  if (!(await validateSigningPublicKey(body.agent_public_key || ""))) {
     return json({ error: "invalid_agent_public_key" }, { status: 400 });
   }
-  if (!(await validateP256PublicKeyBase64URL(body.agent_encryption_public_key || ""))) {
+  if (!(await validateEncryptionPublicKey(body.agent_encryption_public_key || ""))) {
     return json({ error: "invalid_agent_encryption_public_key" }, { status: 400 });
   }
   const bearer = bearerToken(request);

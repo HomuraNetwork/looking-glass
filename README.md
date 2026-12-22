@@ -177,7 +177,7 @@ You can also build and deploy from your local machine without GitHub Actions.
 
 - Node.js 26.12.1 or later
 - pnpm 12.7
-- Go 1.26.10 or later (Go 1.27.3 recommended)
+- Go 1.26.12 or later (Go 1.27.5 recommended)
 - Docker with Docker Buildx
 - A Cloudflare account, D1 database, and API token with Workers and D1 edit permissions
 
@@ -227,6 +227,16 @@ The Controller can centrally manage Agent TLS certificates using:
 - Agent self-signed certificates
 - Manually imported certificates
 - Automated ACME issuance and renewal with DNS-01
+
+### Upgrading existing keys
+
+New self-signed certificates and new ACME certificate requests use ECDSA P-384. Existing certificates stay in service until replacement. Renewal creates a new leaf key. Imported certificates must be replaced manually. New ACME accounts use P-384, while existing P-256 accounts retain their identity. Check CA support for ES384 before creating an account. Replacing the account key in settings does not perform an ACME account rollover.
+
+1. Upgrade the Controller first. Keep the three signing keys while upgrading all agents. An older agent cannot verify ES384 releases or configuration.
+2. Check the curve shown for each signing key in the admin panel. During a maintenance window, explicitly regenerate legacy Ed25519 signing keys and restart agents while the Controller is reachable. Rotation invalidates existing tokens and can interrupt admin operations. Confirm the running revision before relying on updates.
+3. Existing certificate delivery keys stay paired with their nodes. To migrate an old P-256 recipient, stop the old service, retain a protected backup of its data, and bootstrap the same node with a fresh init token and an empty data directory. Verify managed certificate delivery. Reinitialization replaces the old node token.
+
+`config pending` means the Controller is waiting for confirmation. `restart required` means the agent downloaded the current revision but still serves older settings. Changing only metadata or synchronizing DNS does not require a restart.
 
 > [!NOTE]
 > Requests from Cloudflare Workers to the Let's Encrypt ACME service encounter connection errors, preventing automated issuance. Use ZeroSSL (including email-based EAB registration), Google Trust Services, or a custom ACME service instead. You can also keep the Agent's self-signed certificate or import a certificate in `/admin`.
@@ -333,7 +343,7 @@ LG_BUILD_ID="$(git log -1 --format=%h -- agent 2>/dev/null || echo latest)" \
 | Self-hosted deployment | Docker |
 | Self-hosted database | SQLite (`node:sqlite`) |
 | Agent communication | HTTPS / TLS |
-| Configuration / update signing | Ed25519 |
+| Configuration / update signing | ES384 (existing Ed25519 keys supported) |
 | Certificate management | ACME / DNS-01 |
 | MTR ASN lookup | Team Cymru Bulk Whois |
 | Route testing | Ping / Traceroute / MTR / NextTrace |

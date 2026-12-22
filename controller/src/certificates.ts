@@ -1,6 +1,6 @@
 import { Env } from "./config";
 import { requireAdmin } from "./admin-auth";
-import { encryptForP256PublicKey, p256KeyID } from "./certificate-encryption";
+import { encryptForNode, recipientKeyIDFor } from "./certificate-encryption";
 import { getAdminNodeBySlug, listAdminNodes } from "./db";
 import { json, methodNotAllowed, readJSON } from "./http";
 import { workerWarn } from "./log";
@@ -474,9 +474,9 @@ async function storeCertificateBundleForNode(
     caPEM: bundle.ca_pem,
     certExpiresAt: bundle.cert_expires_at,
   });
-  const encrypted = await encryptForP256PublicKey(JSON.stringify(signed), target.agent_encryption_public_key);
+  const encrypted = await encryptForNode(JSON.stringify(signed), target.agent_encryption_public_key);
   const nodeBundleID = `ncb_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
-  const recipientKeyID = await p256KeyID(target.agent_encryption_public_key);
+  const recipientKeyID = await recipientKeyIDFor(target.agent_encryption_public_key);
   await db.prepare(
     `INSERT INTO node_certificate_bundles (id, node_id, bundle_id, encrypted_payload, recipient_key_id, status, created_at, synced_at)
      VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL)`,

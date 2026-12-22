@@ -4,11 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -22,6 +21,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"reflect"
 	goruntime "runtime"
 	"strconv"
 	"strings"
@@ -43,6 +43,7 @@ import (
 	"hlg/internal/probe"
 	"hlg/internal/runtime"
 	"hlg/internal/server"
+	"hlg/internal/signing"
 	"hlg/internal/token"
 )
 
@@ -694,9 +695,6 @@ func main() {
 	}
 	certPath := filepath.Join(cfg.DataDir, certstore.CertFile)
 	keyPath := filepath.Join(cfg.DataDir, certstore.KeyFile)
-	if cfg.Controller != "" && cfg.NodeToken != "" {
-		go startControllerSync(context.Background(), syncRunner)
-	}
 	srv := &http.Server{
 		Addr:              cfg.Bind,
 		Handler:           mux,
@@ -708,7 +706,14 @@ func main() {
 			GetCertificate: dynamicCertificate(certPath, keyPath),
 		},
 	}
-	logging.Fatalf("%v", srv.ListenAndServeTLS("", ""))
+	listener, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		logging.Fatalf("listen: %v", err)
+	}
+	if cfg.Controller != "" && cfg.NodeToken != "" {
+		go startControllerSync(context.Background(), syncRunner, cfg)
+	}
+	logging.Fatalf("%v", srv.ServeTLS(listener, "", ""))
 }
 
 type controllerDownloadReporter struct {
@@ -757,18 +762,18 @@ func (r controllerDownloadReporter) ReportDownload(ctx context.Context, report s
 	return nil
 }
 
-func adminKeysFromBundle(bundle *config.SignedBundle) map[string]ed25519.PublicKey {
-	keys := map[string]ed25519.PublicKey{}
+func adminKeysFromBundle(bundle *config.SignedBundle) map[string]crypto.PublicKey {
+	keys := map[string]crypto.PublicKey{}
 	if bundle == nil {
 		return keys
 	}
 	for _, item := range bundle.Keyset {
-		if item.Use != "admin_verify" || item.Alg != "Ed25519" {
+		if item.Use != "admin_verify" {
 			continue
 		}
-		raw, err := base64.RawURLEncoding.DecodeString(item.PublicKey)
-		if err == nil && len(raw) == ed25519.PublicKeySize {
-			keys[item.KID] = ed25519.PublicKey(raw)
+		key, err := signing.ParsePublicKey(item.Alg, item.PublicKey)
+		if err == nil {
+			keys[item.KID] = key
 		}
 	}
 	return keys
@@ -913,12 +918,38 @@ func (s *syncRunner) run(ctx context.Context) error {
 	defer s.mu.Unlock()
 	bundle, err := syncControllerState(ctx, s.cfg, s.activeBundle, s.store, s.publicIPs)
 	s.activeBundle = bundle
+	if active := s.cfg.RemoteBundle; active != nil && bundle != nil && bundle.Version > active.Version {
+		// The IP providers were refreshed above. Everything else is held
+		// by the handlers created at startup until the service restarts.
+		applied := sameServingConfig(active, bundle)
+		if applied {
+			s.cfg.RemoteBundle = bundle
+		}
+		if reportErr := enroll.NewClient(s.cfg).ReportConfig(ctx, bundle.Version, applied); reportErr != nil {
+			logging.Warnf("config status report failed: %v", reportErr)
+		}
+	}
 	return err
 }
 
-func startControllerSync(ctx context.Context, runner *syncRunner) {
+func sameServingConfig(a, b *config.SignedBundle) bool {
+	return a.NodeID == b.NodeID && a.Domain == b.Domain && a.DynamicIP == b.DynamicIP &&
+		a.ConfigKID == b.ConfigKID && reflect.DeepEqual(a.Keyset, b.Keyset) &&
+		reflect.DeepEqual(a.Features, b.Features) && reflect.DeepEqual(a.Limits, b.Limits)
+}
+
+func startControllerSync(ctx context.Context, runner *syncRunner, startup config.Config) {
+	// The startup pull happens before the listener and handlers exist.
+	// Confirm the actual running revision without waiting for another pull.
+	if active := startup.RemoteBundle; active != nil {
+		reportCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if err := enroll.NewClient(startup).ReportConfig(reportCtx, active.Version, true); err != nil {
+			logging.Warnf("initial config status report failed: %v", err)
+		}
+		cancel()
+	}
 	for {
-		interval := syncInterval(runner.cfg, runner.store)
+		interval := syncInterval(startup, runner.store)
 		timer := time.NewTimer(interval)
 		select {
 		case <-timer.C:

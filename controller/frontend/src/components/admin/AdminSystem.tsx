@@ -457,8 +457,8 @@ export function AdminSystem(props: Props) {
         <TabsContent value="keys">
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">Ed25519 signing keys</CardTitle>
-              <CardDescription>Sign tokens, node config bundles, and admin operations. Generate once; rotating invalidates issued material.</CardDescription>
+              <CardTitle className="text-base">Signing keys</CardTitle>
+              <CardDescription>New keys use P-384. Upgrade all agents before rotating existing Ed25519 keys. Rotation invalidates issued tokens and requires an agent restart.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               {["LG_TOKEN_SIGN_JWK", "LG_CONFIG_SIGN_JWK", "LG_ADMIN_SIGN_JWK"].map((key) => (
@@ -1008,6 +1008,7 @@ function SecretField({ secret, label, onUpdateSecret, onError, onSaved, busy, se
         <Label htmlFor={inputID} className="flex items-center gap-1.5 text-sm font-medium">
           {currentSecret.configured ? <Check className="text-success" /> : null}
           {label}
+          {currentSecret.curve && <span className="text-xs text-muted-foreground">{currentSecret.curve}</span>}
         </Label>
         <SourceBadges configured={currentSecret.configured} source={currentSecret.source} />
       </div>

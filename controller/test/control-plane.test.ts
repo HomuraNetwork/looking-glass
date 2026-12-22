@@ -501,12 +501,18 @@ describe("minimal control plane", () => {
     expect(await verifySignedConfigBundle(body.config, TEST_CONFIG_SIGN_JWK)).toBe(true);
   });
 
-  it("verifies the actual Worker bundle with the real Go verifier", async () => {
+  it.each(["legacy", "ES384"])("verifies the %s Worker bundle with the real Go verifier", async (mode) => {
     const db = memoryD1();
     await db.prepare(`INSERT INTO nodes (id, domain, display_name, display_label, profile_id, enabled, hidden, maintenance, config_version, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind("cross-lang", "cross-lang.example", "Cross", "TEST", "default", 1, 0, 0, 7, 1780000000, 1780000000).run();
     await insertNodeProfile(db, "default", { ...defaultProfileConfig, limits: { ...defaultProfileConfig.limits, download_max_requests_per_token: 17, download_max_bytes_multiplier: 9, guard_private_ip: false } });
     await seedControlPlaneSecrets(db);
+    if (mode === "ES384") {
+      const { generateRuntimeSecretValue } = await import("../src/runtime-secrets");
+      for (const key of ["LG_TOKEN_SIGN_JWK", "LG_CONFIG_SIGN_JWK", "LG_ADMIN_SIGN_JWK"] as const) {
+        await insertRuntimeSecret(db, key, await generateRuntimeSecretValue(key));
+      }
+    }
     const bundles = [];
     for (const guard of [undefined, true, false]) {
       const limits = { ...defaultProfileConfig.limits, download_max_requests_per_token: 17, download_max_bytes_multiplier: 9 } as Record<string, unknown>;
@@ -516,6 +522,7 @@ describe("minimal control plane", () => {
       expect(bundle.limits).toMatchObject({ download_max_requests_per_token: 17, download_max_bytes_multiplier: 9 });
       if (guard === undefined) expect(bundle.limits).not.toHaveProperty("guard_private_ip");
       else expect(bundle.limits).toHaveProperty("guard_private_ip", guard);
+      expect(bundle.keyset).toMatchObject(Array(3).fill({ alg: mode === "legacy" ? "Ed25519" : "ES384" }));
       bundles.push(bundle);
     }
     const dir = mkdtempSync(join(tmpdir(), "lg-cross-lang-"));
@@ -1331,6 +1338,12 @@ describe("minimal control plane", () => {
           );
         }
         if (url === "https://acme.test/finalize/1") {
+          const csr = Buffer.from(String(jwsPayload(init?.body).csr), "base64url");
+          const parsed = execFileSync("openssl", ["req", "-inform", "DER", "-noout", "-verify", "-text"], {
+            input: csr, encoding: "utf8", stdio: "pipe",
+          });
+          expect(parsed).toContain("secp384r1");
+          expect(parsed).toContain("ecdsa-with-SHA384");
           finalizations += 1;
           return Response.json({ status: "processing" }, { headers: { "replay-nonce": "nonce-finalize" } });
         }
@@ -1353,7 +1366,7 @@ describe("minimal control plane", () => {
     expect(payload.externalAccountBinding).toBeTruthy();
     const eab = payload.externalAccountBinding as { protected: string; payload: string; signature: string };
     expect(jwsProtected(eab.protected)).toMatchObject({ alg: "HS256", kid: "kid-test", url: "https://acme.test/new-account" });
-    expect(jwsPayloadPart(eab.payload)).toMatchObject({ kty: "EC", crv: "P-256", x: expect.any(String), y: expect.any(String) });
+    expect(jwsPayloadPart(eab.payload)).toMatchObject({ kty: "EC", crv: "P-384", x: expect.any(String), y: expect.any(String) });
     expect(eab.signature).toEqual(expect.any(String));
 
     const { finalizeManagedCertificateOrder, pendingCertificateOrder } = await import("../src/acme");
@@ -4505,7 +4518,7 @@ function memoryD1(options: { seedRuntimeSecrets?: boolean; nodePort?: number } =
                     changes = 1;
                   }
                 } else if (sql.includes("SET slug = ?")) {
-                  const row = findNode(values[21]);
+                  const row = findNode(values[values.length - 1]);
                   if (row) {
                     row.slug = values[0];
                     row.domain = values[1];

@@ -128,7 +128,7 @@ export async function handleAdminNodes(request: Request, env: Env, runtime?: App
   const install = init ? await getAgentInstallConfig(env.DB) : null;
   // Nudge the node so a config change takes effect promptly; failures are
   // non-fatal (a node without a valid certificate recovers on its own).
-  if (oldNode) {
+  if (oldNode && (!("config_version" in saved) || saved.config_version !== oldNode.config_version)) {
     const task = triggerNodeSync(env, saved);
     runtime?.waitUntil?.(task);
   }

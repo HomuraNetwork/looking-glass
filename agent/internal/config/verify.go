@@ -1,11 +1,14 @@
 package config
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"time"
+
+	"hlg/internal/signing"
 )
 
 const signedBundleClockSkew = 5 * time.Minute
@@ -58,7 +61,7 @@ func VerifySignedBundle(bundle SignedBundle, nodeID string, now time.Time) error
 	if err != nil {
 		return err
 	}
-	if ed25519.Verify(publicKey, payload, signature) {
+	if signing.Verify(publicKey, payload, signature) {
 		return nil
 	}
 	// Bundles issued before the download budget fields were added remain
@@ -66,12 +69,12 @@ func VerifySignedBundle(bundle SignedBundle, nodeID string, now time.Time) error
 	// absent (zero after JSON unmarshalling), so it cannot silently discard a
 	// signed effective setting. The signature is still checked with the same
 	// trusted key; this only changes the historical canonical JSON shape.
-	if bundle.Limits.DownloadMaxRequestsPerToken == 0 && bundle.Limits.DownloadMaxBytesMultiplier == 0 {
-		if legacy, legacyErr := legacyBundleSigningPayload(bundle, true); legacyErr == nil && ed25519.Verify(publicKey, legacy, signature) {
+	if _, legacyKey := publicKey.(ed25519.PublicKey); legacyKey && bundle.Limits.DownloadMaxRequestsPerToken == 0 && bundle.Limits.DownloadMaxBytesMultiplier == 0 {
+		if legacy, legacyErr := legacyBundleSigningPayload(bundle, true); legacyErr == nil && signing.Verify(publicKey, legacy, signature) {
 			return nil
 		}
 		if bundle.Limits.GuardPrivateIP == nil {
-			if legacy, legacyErr := legacyBundleSigningPayload(bundle, false); legacyErr == nil && ed25519.Verify(publicKey, legacy, signature) {
+			if legacy, legacyErr := legacyBundleSigningPayload(bundle, false); legacyErr == nil && signing.Verify(publicKey, legacy, signature) {
 				return nil
 			}
 		}
@@ -176,19 +179,19 @@ func legacyBundleSigningPayload(bundle SignedBundle, withGuard bool) ([]byte, er
 	return json.Marshal(legacy)
 }
 
-func bundleConfigPublicKey(bundle SignedBundle) (ed25519.PublicKey, error) {
+func bundleConfigPublicKey(bundle SignedBundle) (crypto.PublicKey, error) {
 	if bundle.ConfigKID == "" {
 		return nil, ErrBundleConfigKID
 	}
 	for _, item := range bundle.Keyset {
-		if item.KID != bundle.ConfigKID || item.Use != "config_verify" || item.Alg != "Ed25519" {
+		if item.KID != bundle.ConfigKID || item.Use != "config_verify" {
 			continue
 		}
-		raw, err := base64.RawURLEncoding.DecodeString(item.PublicKey)
-		if err != nil || len(raw) != ed25519.PublicKeySize {
+		key, err := signing.ParsePublicKey(item.Alg, item.PublicKey)
+		if err != nil {
 			return nil, ErrBundleConfigKey
 		}
-		return ed25519.PublicKey(raw), nil
+		return key, nil
 	}
 	return nil, ErrBundleConfigKey
 }

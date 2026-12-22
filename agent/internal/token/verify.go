@@ -2,7 +2,7 @@ package token
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto"
 	"encoding/json"
 	"errors"
 	"net/netip"
@@ -103,13 +103,13 @@ func (v *Verifier) verifiedPayload(ctx context.Context, raw, use string) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	if !ed25519.Verify(pub, payload, signature) {
+	if !signing.Verify(pub, payload, signature) {
 		return nil, ErrBadSignature
 	}
 	return payload, nil
 }
 
-func (v *Verifier) publicKey(ctx context.Context, kid, use string) (ed25519.PublicKey, error) {
+func (v *Verifier) publicKey(ctx context.Context, kid, use string) (crypto.PublicKey, error) {
 	pub, err := v.cfg.Keyset.PublicKey(kid, use)
 	if err == nil {
 		return pub, nil

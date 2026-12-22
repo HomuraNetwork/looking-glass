@@ -10,7 +10,7 @@ import type { SqlDatabase } from "./runtime";
  * - `cert_applied`       a certificate bundle was applied (info: expiry/fingerprint)
  * - `cert_nudge`         the controller asked the node to pull (info: bundle id)
  */
-export type NodeEventType = "up" | "down" | "agent_started" | "cert_applied" | "cert_nudge" | "dns_pending";
+export type NodeEventType = "up" | "down" | "agent_started" | "cert_applied" | "cert_nudge" | "dns_pending" | "config_staged";
 
 export interface NodeEventInput {
   nodeID: string;

@@ -2,12 +2,16 @@ package enroll
 
 import (
 	"crypto/ecdh"
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+
+	"hlg/internal/atomicfile"
 )
 
 type identityFile struct {
@@ -34,8 +38,18 @@ func loadOrCreateIdentity(dataDir string) (identityFile, error) {
 			return identityFile{}, err
 		}
 		return existing, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return identityFile{}, err
 	}
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		return identityFile{}, err
+	}
+	pub, err := key.PublicKey.Bytes()
+	if err != nil {
+		return identityFile{}, err
+	}
+	priv, err := key.Bytes()
 	if err != nil {
 		return identityFile{}, err
 	}
@@ -56,7 +70,7 @@ func loadOrCreateIdentity(dataDir string) (identityFile, error) {
 }
 
 func ensureEncryptionKey(identity *identityFile) error {
-	priv, err := ecdh.P256().GenerateKey(rand.Reader)
+	priv, err := ecdh.P384().GenerateKey(rand.Reader)
 	if err != nil {
 		return err
 	}
@@ -70,7 +84,7 @@ func writeIdentity(path string, identity identityFile) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, b, 0o600); err != nil {
+	if err := atomicfile.Write(path, b, 0o600); err != nil {
 		return err
 	}
 	return nil

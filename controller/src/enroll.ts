@@ -1,11 +1,11 @@
 import { Env } from "./config";
-import { validateP256PublicKeyBase64URL } from "./certificate-encryption";
+import { validateEncryptionPublicKey } from "./certificate-encryption";
 import { ensureDefaultNodeProfile } from "./db-bootstrap";
 import { enrolledFeatures, getAdminNode } from "./db";
 import { json, readJSON } from "./http";
 import { syncNodePublicIPs } from "./node-ip";
 import { getRuntimeJWK } from "./runtime-secrets";
-import { kidFromJWK, publicKeyFromJWK, sha256Hex, signCompact, validateEd25519PublicKeyBase64URL } from "./signing";
+import { signingAlgorithm, kidFromJWK, publicKeyFromJWK, sha256Hex, signCompact, validateSigningPublicKey } from "./signing";
 import type { SqlDatabase } from "./runtime";
 
 interface EnrollRequest {
@@ -33,10 +33,10 @@ interface EnrollTokenRow {
 export async function handleEnroll(request: Request, env: Env): Promise<Response> {
   if (!env.DB) return json({ error: "d1_required" }, { status: 503 });
   const body = await readJSON<EnrollRequest>(request);
-  if (!(await validateEd25519PublicKeyBase64URL(body.agent_public_key))) {
+  if (!(await validateSigningPublicKey(body.agent_public_key))) {
     return json({ error: "invalid_agent_public_key" }, { status: 400 });
   }
-  if (!(await validateP256PublicKeyBase64URL(body.agent_encryption_public_key))) {
+  if (!(await validateEncryptionPublicKey(body.agent_encryption_public_key))) {
     return json({ error: "invalid_agent_encryption_public_key" }, { status: 400 });
   }
   const token = await consumeEnrollToken(env, body.enroll_token);
@@ -131,9 +131,9 @@ export async function buildSignedConfig(env: Env, nodeID: string): Promise<Recor
   payload.limits = bundleLimits(limits);
   payload.config_kid = configKid;
   payload.keyset = [
-    { kid: adminKid, alg: "Ed25519", use: "admin_verify", public_key: publicKeyFromJWK(adminJwk) },
-    { kid: configKid, alg: "Ed25519", use: "config_verify", public_key: publicKeyFromJWK(configJwk) },
-    { kid: tokenKid, alg: "Ed25519", use: "token_verify", public_key: publicKeyFromJWK(tokenJwk) },
+    { kid: adminKid, alg: signingAlgorithm(adminJwk), use: "admin_verify", public_key: publicKeyFromJWK(adminJwk) },
+    { kid: configKid, alg: signingAlgorithm(configJwk), use: "config_verify", public_key: publicKeyFromJWK(configJwk) },
+    { kid: tokenKid, alg: signingAlgorithm(tokenJwk), use: "token_verify", public_key: publicKeyFromJWK(tokenJwk) },
   ];
   payload.signature = "";
   const signed = await signCompact(payload, configJwk);
